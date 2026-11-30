@@ -4,8 +4,11 @@ This module tests the ModuleMapResolver class and ResolvedModule dataclass
 used for matching endpoint paths to target modules.
 """
 
+import pytest
+
 from otterapi.codegen.splitting import ModuleMapResolver, ResolvedModule
 from otterapi.config import ModuleDefinition, ModuleSplitConfig
+from otterapi.exceptions import ConfigurationError
 
 
 class TestResolvedModule:
@@ -529,3 +532,38 @@ class TestPrefixSegmentBoundary:
         resolver = ModuleMapResolver(ModuleSplitConfig(enabled=True, strategy='path'))
         assert resolver.resolve('/apikeys', 'GET').module_path == ['apikeys']
         assert resolver.resolve('/api/users', 'GET').module_path == ['users']
+
+
+class TestReservedModuleNames:
+    """Derived module names must not overwrite the package's generated files."""
+
+    RESERVED = frozenset({'models', 'client', '_client'})
+
+    def test_derived_names_matching_generated_files_get_a_suffix(self):
+        resolver = ModuleMapResolver(
+            ModuleSplitConfig(enabled=True, strategy='tag'), self.RESERVED
+        )
+        assert resolver.resolve('/a', 'GET', tags=['Models']).module_path == ['models_']
+        assert resolver.resolve('/b', 'GET', tags=['_models']).module_path == [
+            'models_'
+        ]
+        assert resolver.resolve('/c', 'GET', tags=['Client']).module_path == ['client_']
+        assert resolver.resolve('/d', 'GET', tags=['Pets']).module_path == ['pets']
+
+        by_path = ModuleMapResolver(
+            ModuleSplitConfig(enabled=True, strategy='path'), self.RESERVED
+        )
+        assert by_path.resolve('/models/1', 'GET').module_path == ['models_']
+
+    def test_configured_names_matching_generated_files_are_rejected(self):
+        with pytest.raises(ConfigurationError, match="'models'"):
+            ModuleMapResolver(
+                ModuleSplitConfig(
+                    enabled=True, strategy='custom', module_map={'models': ['/m/*']}
+                ),
+                self.RESERVED,
+            )
+        with pytest.raises(ConfigurationError, match="'client'"):
+            ModuleMapResolver(
+                ModuleSplitConfig(enabled=True, fallback_module='client'), self.RESERVED
+            )

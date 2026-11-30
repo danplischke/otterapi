@@ -1105,8 +1105,21 @@ class Codegen(OpenAPIProcessor):
             SplitModuleEmitter,
         )
 
-        # Build the module tree
-        builder = ModuleTreeBuilder(self.config.module_split)
+        # Build the module tree. Endpoint modules share the package root with
+        # the generated files, so their names must not collide with them.
+        reserved = frozenset(
+            {
+                self.config.models_file.removesuffix('.py'),
+                self.config.endpoints_file.removesuffix('.py'),
+                'endpoints',
+                'client',
+                '_client',
+                '_clients',
+                '__init__',
+                *(f.module_filename.removesuffix('.py') for f in all_features()),
+            }
+        )
+        builder = ModuleTreeBuilder(self.config.module_split, reserved)
         tree = builder.build(endpoints)
 
         # Emit the split modules

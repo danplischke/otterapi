@@ -27,6 +27,7 @@ from otterapi.codegen.emit import (
     build_endpoints_module_body,
 )
 from otterapi.codegen.utils import ModuleWriter, to_module_name
+from otterapi.exceptions import ConfigurationError
 
 if TYPE_CHECKING:
     from otterapi.codegen.types import Endpoint, Type
@@ -184,14 +185,18 @@ class ModuleTreeBuilder:
         >>> tree = builder.build(endpoints)
     """
 
-    def __init__(self, config: ModuleSplitConfig):
+    def __init__(
+        self, config: ModuleSplitConfig, reserved: frozenset[str] = frozenset()
+    ):
         """Initialize the tree builder.
 
         Args:
             config: The module split configuration.
+            reserved: Top-level names used by generated files; see
+                :class:`ModuleMapResolver`.
         """
         self.config = config
-        self.resolver = ModuleMapResolver(config)
+        self.resolver = ModuleMapResolver(config, reserved)
 
     def build(self, endpoints: list[Endpoint]) -> ModuleTree:
         """Build a module tree from a list of endpoints.
@@ -395,9 +400,32 @@ class ModuleMapResolver:
         'users'
     """
 
-    def __init__(self, config: ModuleSplitConfig):
-        """Initialize the resolver with configuration."""
+    def __init__(
+        self, config: ModuleSplitConfig, reserved: frozenset[str] = frozenset()
+    ):
+        """Initialize the resolver with configuration.
+
+        Args:
+            config: The module split configuration.
+            reserved: Top-level names the generated package already uses for
+                its own files (``models``, ``client``, ``_client`` ...). A tag
+                or path segment that sanitizes to one of them gets a trailing
+                ``_``; a configured ``module_map`` key or ``fallback_module``
+                that uses one is rejected, since it would overwrite that file.
+
+        Raises:
+            ConfigurationError: If a configured module name is reserved.
+        """
         self.config = config
+        self.reserved = reserved
+        configured = [*(config.module_map or {}), config.fallback_module]
+        clashes = sorted({name for name in configured if name in reserved})
+        if clashes:
+            raise ConfigurationError(
+                f'Module name(s) {", ".join(map(repr, clashes))} would overwrite '
+                'a generated file; rename them in module_split.module_map / '
+                'fallback_module'
+            )
 
     def resolve(
         self,
@@ -428,7 +456,7 @@ class ModuleMapResolver:
                 return result
 
         if self._should_use_tags() and tags:
-            module_name = self._sanitize(tags[0])
+            module_name = self._unreserved(self._sanitize(tags[0]))
             return ResolvedModule(
                 module_path=[module_name],
                 resolution='tag',
@@ -439,7 +467,7 @@ class ModuleMapResolver:
             path_module = self._extract_from_path(stripped_path)
             if path_module:
                 return ResolvedModule(
-                    module_path=[path_module],
+                    module_path=[self._unreserved(path_module)],
                     resolution='path',
                     stripped_path=stripped_path,
                 )
@@ -598,6 +626,10 @@ class ModuleMapResolver:
     def _sanitize(self, name: str) -> str:
         """Sanitize a name to be a valid Python module identifier."""
         return to_module_name(name)
+
+    def _unreserved(self, module_name: str) -> str:
+        """Suffix ``_`` to a derived module name that matches a generated file."""
+        return f'{module_name}_' if module_name in self.reserved else module_name
 
 
 # =============================================================================
