@@ -204,6 +204,9 @@ omit = [
 # CI test matrix's job, not mypy's.
 files = ["otterapi"]
 ignore_missing_imports = true
+check_untyped_defs = true
+warn_redundant_casts = true
+strict_equality = true
 plugins = ["pydantic.mypy"]
 # The test suite is not type-clean yet; gating on the library is what protects
 # users. Drop this exclusion once the tests are annotated.

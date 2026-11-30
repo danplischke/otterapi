@@ -20,7 +20,7 @@ CLI Usage:
     $ otter validate ./api.yaml  # Validate an OpenAPI spec
 
 For more information, see the documentation at:
-https://github.com/danplischke/otter
+https://github.com/danplischke/otterapi
 """
 
 from otterapi.codegen.codegen import Codegen

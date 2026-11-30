@@ -175,11 +175,6 @@ class Type:
     )
     annotation_imports: dict[str, set[str]] = dataclasses.field(default_factory=dict)
 
-    def __hash__(self):
-        """Make Type hashable based on its name (for use in sets/dicts)."""
-        # We only hash based on name since we use name as the key in the types dict
-        return hash(self.name)
-
     def add_dependency(self, type_: 'Type') -> None:
         if type_.name is not None:
             self.dependencies.add(type_.name)

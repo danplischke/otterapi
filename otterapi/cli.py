@@ -21,7 +21,12 @@ from rich.table import Table
 
 from otterapi.codegen.codegen import Codegen
 from otterapi.codegen.schema import SchemaLoader
-from otterapi.config import CodegenConfig, DocumentConfig, get_config
+from otterapi.config import (
+    CodegenConfig,
+    DocumentConfig,
+    create_default_config,
+    get_config,
+)
 from otterapi.exceptions import OtterAPIError, SchemaLoadError, SchemaValidationError
 
 console = Console()
@@ -38,7 +43,7 @@ def _commented_optional_sections() -> str:
     return """
 # ----------------------------------------------------------------------
 # Optional sections -- uncomment to enable. See the README for details:
-#   https://github.com/danplischke/otter
+#   https://github.com/danplischke/otterapi
 # ----------------------------------------------------------------------
 
 # documents:
@@ -87,15 +92,20 @@ def _commented_optional_sections() -> str:
 """
 
 
+def _print_version() -> None:
+    """Print the installed OtterAPI version."""
+    try:
+        from otterapi._version import version as ver
+
+        console.print(f'otterapi version: [bold]{ver}[/bold]')
+    except ImportError:
+        console.print('otterapi version: [dim]unknown (development)[/dim]')
+
+
 def _version_callback(value: bool) -> None:
     """Print version and exit if --version flag is passed."""
     if value:
-        try:
-            from otterapi._version import version as ver
-
-            console.print(f'otterapi version: [bold]{ver}[/bold]')
-        except ImportError:
-            console.print('otterapi version: [dim]unknown (development)[/dim]')
+        _print_version()
         raise typer.Exit()
 
 
@@ -176,8 +186,14 @@ def _resolve_codegen_config(
         raise typer.Exit(1)
 
     if base_url:
-        for document in resolved.documents:
-            document.base_url = base_url
+        resolved = resolved.model_copy(
+            update={
+                'documents': [
+                    document.model_copy(update={'base_url': base_url})
+                    for document in resolved.documents
+                ]
+            }
+        )
     return resolved
 
 
@@ -225,7 +241,7 @@ def generate(
     config: Annotated[
         str | None,
         typer.Option(
-            '--config', '-c', help='Path to configuration file (YAML or JSON)'
+            '--config', '-c', help='Path to configuration file (YAML, JSON, or TOML)'
         ),
     ] = None,
     source: Annotated[
@@ -307,6 +323,30 @@ def generate(
         raise typer.Exit(1)
 
 
+def _format_toml_value(value: Any) -> str:
+    """Format a scalar value as a TOML literal."""
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, (int, float)):
+        return str(value)
+    return json.dumps(str(value))
+
+
+def _render_toml_config(config_data: dict[str, Any]) -> str:
+    """Render a config dict as a ``[tool.otterapi]`` TOML document."""
+    lines = ['[tool.otterapi]']
+    for key, value in config_data.items():
+        if key == 'documents':
+            continue
+        lines.append(f'{key} = {_format_toml_value(value)}')
+    for doc in config_data.get('documents', []):
+        lines.append('')
+        lines.append('[[tool.otterapi.documents]]')
+        for key, value in doc.items():
+            lines.append(f'{key} = {_format_toml_value(value)}')
+    return '\n'.join(lines) + '\n'
+
+
 @app.command()
 def init(
     path: Annotated[
@@ -325,6 +365,7 @@ def init(
         otter init
         otter init otter.yaml
         otter init config.json --force
+        otter init otter.toml
     """
     config_path = Path(path)
 
@@ -337,23 +378,30 @@ def init(
 
     console.print(Panel('[bold]OtterAPI Configuration Setup[/bold]'))
 
+    defaults = create_default_config()
+    default_doc = defaults['documents'][0]
+
     # Get source
     source = typer.prompt(
         '\nOpenAPI specification source (URL or file path)',
-        default='https://petstore3.swagger.io/api/v3/openapi.json',
+        default=default_doc['source'],
     )
 
     # Get output directory
-    output = typer.prompt('Output directory for generated code', default='./client')
+    output = typer.prompt(
+        'Output directory for generated code', default=default_doc['output']
+    )
 
     # Get models file name
-    models_file = typer.prompt('Models file name', default='models.py')
+    models_file = typer.prompt('Models file name', default=default_doc['models_file'])
 
     # Get endpoints file name
-    endpoints_file = typer.prompt('Endpoints file name', default='endpoints.py')
+    endpoints_file = typer.prompt(
+        'Endpoints file name', default=default_doc['endpoints_file']
+    )
 
     # Build config
-    config_data = {
+    config_data: dict[str, Any] = {
         'documents': [
             {
                 'source': source,
@@ -372,20 +420,26 @@ def init(
 
     # Write config file
     config_path.parent.mkdir(parents=True, exist_ok=True)
+    suffix = config_path.suffix.lower()
 
-    if path.endswith('.json'):
+    if suffix == '.json':
         content = json.dumps(config_data, indent=2)
+        lexer = 'json'
+    elif suffix == '.toml':
+        content = _render_toml_config(config_data)
+        lexer = 'toml'
     else:
         content = yaml.dump(config_data, default_flow_style=False, sort_keys=False)
         # Append commented-out scaffolds for the optional sections so users can
         # discover them by editing instead of cross-referencing the README.
         content += _commented_optional_sections()
+        lexer = 'yaml'
 
-    config_path.write_text(content)
+    config_path.write_text(content, encoding='utf-8')
 
     console.print(f'\n[green]✓[/green] Configuration saved to {config_path}')
     console.print('\n[dim]Preview:[/dim]')
-    syntax = Syntax(content, 'yaml' if not path.endswith('.json') else 'json')
+    syntax = Syntax(content, lexer)
     console.print(syntax)
 
     console.print(
@@ -523,12 +577,7 @@ def validate(
 @app.command()
 def version() -> None:
     """Show the version of OtterAPI."""
-    try:
-        from otterapi._version import version as ver
-
-        console.print(f'otterapi version: [bold]{ver}[/bold]')
-    except ImportError:
-        console.print('otterapi version: [dim]unknown (development)[/dim]')
+    _print_version()
 
 
 if __name__ == '__main__':
