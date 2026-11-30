@@ -3,8 +3,13 @@
 from typing import Any
 
 
+def _is_pydantic_model(obj: Any) -> bool:
+    """Return True if ``obj`` looks like a Pydantic v2 or v1 model."""
+    return hasattr(obj, 'model_dump') or hasattr(obj, 'dict')
+
+
 def _to_dict(obj: Any) -> Any:
-    """Convert an object to a dictionary if it has a model_dump method (Pydantic).
+    """Convert an object to a dictionary if it is a Pydantic v2 or v1 model.
 
     Args:
         obj: The object to convert.
@@ -14,8 +19,7 @@ def _to_dict(obj: Any) -> Any:
     """
     if hasattr(obj, 'model_dump'):
         return obj.model_dump()
-    elif hasattr(obj, 'dict'):
-        # Pydantic v1 compatibility
+    if hasattr(obj, 'dict'):
         return obj.dict()
     return obj
 
@@ -42,13 +46,12 @@ def _normalize_data(data: list | dict) -> list[dict]:
         if not data:
             return []
         # Check if items need conversion (Pydantic models)
-        first = data[0]
-        if hasattr(first, 'model_dump') or hasattr(first, 'dict'):
+        if _is_pydantic_model(data[0]):
             return [_to_dict(item) for item in data]
         return data
 
     # Single Pydantic model
-    if hasattr(data, 'model_dump') or hasattr(data, 'dict'):
+    if _is_pydantic_model(data):
         return [_to_dict(data)]
 
     raise TypeError(

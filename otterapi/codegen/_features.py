@@ -163,9 +163,8 @@ class PaginationFeature(FeatureModule):
 class DataFrameFeature(FeatureModule):
     """Emits ``_dataframe.py`` (pandas / polars converters).
 
-    When ``config.pydantic_version == 1`` the emitted helper uses ``obj.dict()``
-    (the Pydantic v1 serialisation method).  For Pydantic v2 (the default) it
-    uses ``obj.model_dump()`` and removes the dead v1 fallback branch.
+    The runtime helper handles both Pydantic v2 (``model_dump``) and v1
+    (``dict``) directly, without fragile template string rewrites.
     """
 
     module_filename = '_dataframe.py'
@@ -173,45 +172,6 @@ class DataFrameFeature(FeatureModule):
     def is_enabled(self, config: DocumentConfig) -> bool:
         return bool(config.dataframe.enabled) and (
             bool(config.dataframe.pandas) or bool(config.dataframe.polars)
-        )
-
-    def transform_content(self, content: str, config: DocumentConfig) -> str:
-        """Rewrite ``_to_dict`` and ``_normalize_data`` for the target Pydantic version."""
-        if config.pydantic_version == 1:
-            return (
-                content.replace(
-                    # Remove model_dump branch and make dict() the only call path
-                    "if hasattr(obj, 'model_dump'):\n        return obj.model_dump()\n"
-                    "    elif hasattr(obj, 'dict'):\n        # Pydantic v1 compatibility\n"
-                    '        return obj.dict()',
-                    "# Pydantic v1\n    if hasattr(obj, 'dict'):\n        return obj.dict()",
-                )
-                .replace(
-                    # _normalize_data: replace the model_dump / dict check with dict only
-                    "if hasattr(first, 'model_dump') or hasattr(first, 'dict'):",
-                    "if hasattr(first, 'dict'):",
-                )
-                .replace(
-                    # single-item path
-                    "if hasattr(data, 'model_dump') or hasattr(data, 'dict'):",
-                    "if hasattr(data, 'dict'):",
-                )
-            )
-        # pydantic_version == 2 (default): strip the dead v1 .dict() fallback branch
-        return (
-            content.replace(
-                "    elif hasattr(obj, 'dict'):\n        # Pydantic v1 compatibility\n"
-                '        return obj.dict()\n',
-                '',
-            )
-            .replace(
-                "if hasattr(first, 'model_dump') or hasattr(first, 'dict'):",
-                "if hasattr(first, 'model_dump'):",
-            )
-            .replace(
-                "if hasattr(data, 'model_dump') or hasattr(data, 'dict'):",
-                "if hasattr(data, 'model_dump'):",
-            )
         )
 
 

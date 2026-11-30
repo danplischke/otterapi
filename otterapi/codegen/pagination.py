@@ -7,7 +7,6 @@ This module provides utilities for:
 """
 
 from dataclasses import dataclass
-from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -21,8 +20,6 @@ if TYPE_CHECKING:
 __all__ = [
     'PaginationMethodConfig',
     'generate_pagination_module',
-    'get_pagination_imports',
-    'get_pagination_type_checking_imports',
     'get_pagination_config_for_endpoint',
     'endpoint_is_paginated',
 ]
@@ -34,45 +31,10 @@ __all__ = [
 
 
 def generate_pagination_module(output_dir: Path | UPath) -> Path | UPath:
-    """Generate the _pagination.py utility module.
+    """Write ``_pagination.py`` into *output_dir* and return the written path."""
+    from otterapi.codegen._features import PaginationFeature
 
-    Args:
-        output_dir: The output directory where the module should be written.
-
-    Returns:
-        The path to the generated file.
-    """
-    output_dir = UPath(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    file_path = output_dir / '_pagination.py'
-    file_path.write_text(
-        files('otterapi.codegen.runtime').joinpath('_pagination.py').read_text('utf-8'),
-        encoding='utf-8',
-    )
-
-    return file_path
-
-
-def get_pagination_imports() -> dict[str, set[str]]:
-    """Get the imports needed for pagination method generation.
-
-    Returns:
-        A dictionary mapping module names to sets of imported names.
-    """
-    return {
-        'typing': {'TYPE_CHECKING'},
-        'collections.abc': {'Iterator', 'AsyncIterator'},
-    }
-
-
-def get_pagination_type_checking_imports() -> list[str]:
-    """Get the TYPE_CHECKING imports for pagination.
-
-    Returns:
-        List of import statements to include inside TYPE_CHECKING block.
-    """
-    return []
+    return PaginationFeature().write(output_dir)
 
 
 # =============================================================================
