@@ -43,7 +43,7 @@ import fnmatch
 import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, Unpack, cast
 
 from otterapi.codegen.ast_utils import (
     MODELS_MODULE,
@@ -55,13 +55,12 @@ from otterapi.codegen.ast_utils import (
 )
 from otterapi.codegen.dataframes import get_dataframe_config_for_endpoint
 from otterapi.codegen.endpoints import (
+    DataFrameLibrary,
+    EndpointFunctionConfig,
+    EndpointFunctionFactory,
+    EndpointVariantFields,
+    PaginationStyle,
     build_default_client_code,
-    build_standalone_dataframe_fn,
-    build_standalone_endpoint_fn,
-    build_standalone_page_fn,
-    build_standalone_paginated_dataframe_fn,
-    build_standalone_paginated_fn,
-    build_standalone_paginated_iter_fn,
     endpoint_supports_with_response,
 )
 from otterapi.codegen.export import (
@@ -553,7 +552,6 @@ class EmitSink:
     names: list[str] = field(default_factory=list)
     has_dataframe: bool = False
     has_pagination: bool = False
-    has_export: bool = False
     #: Maps each emitted function name to the endpoint it was generated for.
     #: Populated only while :func:`emit_endpoint` is running (the client
     #: preamble functions have no owner). Used by layout writers that group
@@ -587,30 +585,65 @@ class EmitSink:
             self.owners[name] = self._current_endpoint
 
 
-def build_pagination_config_dict(pag_config: PaginationMethodConfig) -> dict:
-    """Build the plain-dict pagination config passed to the AST builders."""
-    return {
-        'offset_param': pag_config.offset_param,
-        'limit_param': pag_config.limit_param,
-        'cursor_param': pag_config.cursor_param,
-        'page_param': pag_config.page_param,
-        'per_page_param': pag_config.per_page_param,
-        'data_path': pag_config.data_path,
-        'total_path': pag_config.total_path,
-        'next_cursor_path': pag_config.next_cursor_path,
-        'total_pages_path': pag_config.total_pages_path,
-        'default_page_size': pag_config.default_page_size,
-        'send_page_size': pag_config.send_page_size,
-        'cursor_location': pag_config.cursor_location,
-        'limit_location': pag_config.limit_location,
-        'next_cursor_from': pag_config.next_cursor_from,
-        'next_cursor_item_path': pag_config.next_cursor_item_path,
-    }
-
-
 # =============================================================================
 # Endpoint features (the registry, symmetric to _features.all_features())
 # =============================================================================
+
+
+def endpoint_fn(
+    endpoint: Endpoint,
+    fn_name: str,
+    is_async: bool,
+    **config: Unpack[EndpointVariantFields],
+) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, dict[str, set[str]]]:
+    """Build one generated function for ``endpoint``.
+
+    Fills in what every variant shares (name, method, path, parameters, body,
+    docs); ``config`` holds the variant's own ``EndpointFunctionConfig`` fields.
+    """
+    return EndpointFunctionFactory(
+        EndpointFunctionConfig(
+            fn_name=fn_name,
+            method=endpoint.method,
+            path=endpoint.path,
+            parameters=endpoint.parameters,
+            request_body_info=endpoint.request_body,
+            docs=endpoint.description,
+            is_async=is_async,
+            **config,
+        )
+    ).build()
+
+
+class _PaginatedFields(TypedDict):
+    response_type: Type | None
+    pagination_style: PaginationStyle
+    pagination_config: PaginationMethodConfig
+    item_type_ast: ast.expr | None
+    item_type_imports: dict[str, set[str]] | None
+
+
+#: The ``_page`` / ``_pages`` variants and their name suffixes.
+_PAGE_MODES: tuple[tuple[Literal['page', 'pages'], str], ...] = (
+    ('page', '_page'),
+    ('pages', '_pages'),
+)
+
+
+def _paginated(
+    ctx: EndpointContext,
+    item_type_ast: ast.expr | None,
+    item_type_imports: dict[str, set[str]] | None,
+) -> _PaginatedFields:
+    """The ``EndpointFunctionConfig`` fields shared by every paginated variant."""
+    assert ctx.pag_config is not None
+    return {
+        'response_type': ctx.endpoint.response_type,
+        'pagination_style': PaginationStyle(ctx.pag_config.style),
+        'pagination_config': ctx.pag_config,
+        'item_type_ast': item_type_ast,
+        'item_type_imports': item_type_imports,
+    }
 
 
 class EndpointFeature(ABC):
@@ -670,16 +703,12 @@ class CoreEndpointFeature(EndpointFeature):
         for suffix, with_response in variants:
             for is_async, base_name in ctx.name_pairs:
                 fn_name = f'{base_name}{suffix}'
-                fn, imports = build_standalone_endpoint_fn(
-                    fn_name=fn_name,
-                    method=ep.method,
-                    path=ep.path,
-                    parameters=ep.parameters,
-                    request_body_info=ep.request_body,
+                fn, imports = endpoint_fn(
+                    ep,
+                    fn_name,
+                    is_async,
                     response_type=ep.response_type,
                     response_infos=ep.response_infos,
-                    docs=ep.description,
-                    is_async=is_async,
                     unwrap_data_path=ctx.unwrap_path if ctx.should_unwrap else None,
                     unwrap_type_ast=unwrap_type_ast,
                     unwrap_type_imports=unwrap_type_imports,
@@ -694,63 +723,27 @@ class CoreEndpointFeature(EndpointFeature):
         item_type_ast, item_type_imports = ctx.resolver.item_type_ast(
             ep, ctx.pag_config.data_path
         )
-        pag_dict = build_pagination_config_dict(ctx.pag_config)
+        paginated = _paginated(ctx, item_type_ast, item_type_imports)
 
         for is_async, fn_name in ctx.name_pairs:
-            fn, imports = build_standalone_paginated_fn(
-                fn_name=fn_name,
-                method=ep.method,
-                path=ep.path,
-                parameters=ep.parameters,
-                request_body_info=ep.request_body,
-                response_type=ep.response_type,
-                pagination_style=ctx.pag_config.style,
-                pagination_config=pag_dict,
-                item_type_ast=item_type_ast,
-                item_type_imports=item_type_imports,
-                docs=ep.description,
-                is_async=is_async,
-            )
+            fn, imports = endpoint_fn(ep, fn_name, is_async, **paginated)
             sink.add(fn, fn_name, imports)
 
         for is_async, base_fn_name in ctx.name_pairs:
             iter_fn_name = f'{base_fn_name}_iter'
-            fn, imports = build_standalone_paginated_iter_fn(
-                fn_name=iter_fn_name,
-                method=ep.method,
-                path=ep.path,
-                parameters=ep.parameters,
-                request_body_info=ep.request_body,
-                response_type=ep.response_type,
-                pagination_style=ctx.pag_config.style,
-                pagination_config=pag_dict,
-                item_type_ast=item_type_ast,
-                item_type_imports=item_type_imports,
-                docs=ep.description,
-                is_async=is_async,
+            fn, imports = endpoint_fn(
+                ep, iter_fn_name, is_async, is_iterator=True, **paginated
             )
             sink.add(fn, iter_fn_name, imports)
 
         pagination = ctx.config.pagination
         if pagination is None or not pagination.page_variants:
             return
-        for page_mode, suffix in (('page', '_page'), ('pages', '_pages')):
+        for page_mode, suffix in _PAGE_MODES:
             for is_async, base_fn_name in ctx.name_pairs:
                 page_fn_name = f'{base_fn_name}{suffix}'
-                fn, imports = build_standalone_page_fn(
-                    fn_name=page_fn_name,
-                    method=ep.method,
-                    path=ep.path,
-                    parameters=ep.parameters,
-                    request_body_info=ep.request_body,
-                    response_type=ep.response_type,
-                    pagination_style=ctx.pag_config.style,
-                    pagination_config=pag_dict,
-                    page_mode=cast("Literal['page', 'pages']", page_mode),
-                    item_type_ast=item_type_ast,
-                    item_type_imports=item_type_imports,
-                    docs=ep.description,
-                    is_async=is_async,
+                fn, imports = endpoint_fn(
+                    ep, page_fn_name, is_async, page_mode=page_mode, **paginated
                 )
                 sink.add(fn, page_fn_name, imports)
 
@@ -823,7 +816,6 @@ class DataFrameFeature(EndpointFeature):
         item_type_ast, item_type_imports = ctx.resolver.item_type_ast(
             ctx.endpoint, ctx.pag_config.data_path
         )
-        pag_dict = build_pagination_config_dict(ctx.pag_config)
 
         libraries: list[Literal['pandas', 'polars']] = []
         if cfg.dataframe.pandas:
@@ -837,20 +829,13 @@ class DataFrameFeature(EndpointFeature):
             suffix = '_df' if library == 'pandas' else '_pl'
             for is_async, base_name in ctx.name_pairs:
                 fn_name = f'{base_name}{suffix}'
-                fn, imports = build_standalone_paginated_dataframe_fn(
-                    fn_name=fn_name,
-                    method=ep.method,
-                    path=ep.path,
-                    parameters=ep.parameters,
-                    request_body_info=ep.request_body,
-                    response_type=ep.response_type,
-                    pagination_style=ctx.pag_config.style,
-                    pagination_config=pag_dict,
-                    library=library,
-                    item_type_ast=item_type_ast,
-                    item_type_imports=item_type_imports,
-                    docs=ep.description,
-                    is_async=is_async,
+                fn, imports = endpoint_fn(
+                    ep,
+                    fn_name,
+                    is_async,
+                    dataframe_library=DataFrameLibrary(library),
+                    is_paginated_dataframe=True,
+                    **_paginated(ctx, item_type_ast, item_type_imports),
                 )
                 sink.add(fn, fn_name, imports)
                 emitted = True
@@ -887,16 +872,12 @@ class DataFrameFeature(EndpointFeature):
                 continue
             for is_async, base_name in ctx.name_pairs:
                 fn_name = f'{base_name}{suffix}'
-                fn, imports = build_standalone_dataframe_fn(
-                    fn_name=fn_name,
-                    method=ep.method,
-                    path=ep.path,
-                    parameters=ep.parameters,
-                    request_body_info=ep.request_body,
-                    library=cast("Literal['pandas', 'polars']", library),
-                    default_path=df_config.path,
-                    docs=ep.description,
-                    is_async=is_async,
+                fn, imports = endpoint_fn(
+                    ep,
+                    fn_name,
+                    is_async,
+                    dataframe_library=DataFrameLibrary(library),
+                    dataframe_path=df_config.path,
                 )
                 sink.add(fn, fn_name, imports)
                 emitted = True
@@ -930,32 +911,31 @@ class ExportFeature(EndpointFeature):
         else:
             self.emit_standalone(ctx, sink)
 
-    def emit_paginated(self, ctx: EndpointContext, sink: EmitSink) -> bool:
+    def emit_paginated(self, ctx: EndpointContext, sink: EmitSink) -> None:
         """Emit sync+async export wrappers around the paginated ``_iter`` fns."""
         cfg = ctx.config
         if not cfg.export_enabled:
-            return False
+            return
         assert cfg.export is not None and ctx.pag_config is not None
 
         item_type_ast, item_type_imports = ctx.resolver.item_type_ast(
             ctx.endpoint, ctx.pag_config.data_path
         )
         if item_type_ast is None:
-            return False
+            return
         export_model = ctx.resolver.export_model_ast(item_type_ast)
         if export_model is None:
-            return False
+            return
 
         should_generate, formats, _path = cfg.export.should_generate_for_endpoint(
             endpoint_name=ctx.endpoint.config_name,
             returns_list=True,
         )
         if not should_generate:
-            return False
+            return
 
         ep = ctx.endpoint
         default_format = formats[0] if formats else 'csv'
-        pag_dict = build_pagination_config_dict(ctx.pag_config)
         for is_async, base_name in ctx.name_pairs:
             fn_name = f'{base_name}_export'
             fn, imports = build_standalone_paginated_export_fn(
@@ -970,16 +950,15 @@ class ExportFeature(EndpointFeature):
                 default_format=default_format,
                 default_batch_size=cfg.export.batch_size,
                 pagination_style=ctx.pag_config.style,
-                pagination_config=pag_dict,
+                pagination_config=ctx.pag_config,
             )
             sink.add(fn, fn_name, imports)
-        return True
 
-    def emit_standalone(self, ctx: EndpointContext, sink: EmitSink) -> bool:
+    def emit_standalone(self, ctx: EndpointContext, sink: EmitSink) -> None:
         """Emit sync+async export wrappers for a non-paginated list endpoint."""
         cfg = ctx.config
         if not cfg.export_enabled:
-            return False
+            return
         assert cfg.export is not None
 
         # When response unwrapping is active the list lives behind the data path
@@ -990,17 +969,17 @@ class ExportFeature(EndpointFeature):
             ctx.endpoint, data_path
         )
         if item_type_ast is None:
-            return False
+            return
         export_model = ctx.resolver.export_model_ast(item_type_ast)
         if export_model is None:
-            return False
+            return
 
         should_generate, formats, _path = cfg.export.should_generate_for_endpoint(
             endpoint_name=ctx.endpoint.config_name,
             returns_list=True,
         )
         if not should_generate:
-            return False
+            return
 
         # The wrapper calls the base function and pipes its result into
         # ``export``. When that result can be None (an unwrapped list field
@@ -1026,7 +1005,6 @@ class ExportFeature(EndpointFeature):
                 target_returns_optional=target_returns_optional,
             )
             sink.add(fn, fn_name, imports)
-        return True
 
     @staticmethod
     def _base_return_is_optional(ctx: EndpointContext, data_path: str | None) -> bool:
@@ -1090,7 +1068,7 @@ def emit_endpoint(ctx: EndpointContext, sink: EmitSink) -> None:
         _CORE.emit(ctx, sink)
         generated_paginated_df = _DATAFRAME.emit_paginated(ctx, sink)
         sink.has_dataframe |= generated_paginated_df
-        sink.has_export |= _EXPORT.emit_paginated(ctx, sink)
+        _EXPORT.emit_paginated(ctx, sink)
     else:
         _CORE.emit(ctx, sink)
 
@@ -1098,7 +1076,7 @@ def emit_endpoint(ctx: EndpointContext, sink: EmitSink) -> None:
         sink.has_dataframe |= _DATAFRAME.emit_standalone(ctx, sink)
 
     if ctx.pag_config is None:
-        sink.has_export |= _EXPORT.emit_standalone(ctx, sink)
+        _EXPORT.emit_standalone(ctx, sink)
 
     # Orthogonal families run generically after the coupled triad.
     for feature in ADDITIONAL_FEATURES:
