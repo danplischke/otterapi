@@ -28,6 +28,7 @@ from otterapi.codegen.ast_utils import (
 from otterapi.codegen.utils import (
     OpenAPIProcessor,
     sanitize_identifier,
+    sanitize_name_python_keywords,
     sanitize_parameter_field_name,
 )
 from otterapi.exceptions import SchemaReferenceError
@@ -667,15 +668,16 @@ class TypeGenerator(OpenAPIProcessor):
 
         if field_name:
             # e.g., Pet + status -> 'PetStatus', Order + status -> 'OrderStatus'
-            field_part = sanitize_identifier(field_name)
+            field_part = sanitize_identifier(field_name, escape_keywords=False)
             if field_part:
                 field_part = field_part[0].upper() + field_part[1:]
             if base_name:
-                return f'{sanitize_identifier(base_name)}{field_part}'
-            return field_part
+                base_part = sanitize_identifier(base_name, escape_keywords=False)
+                return f'{base_part}{field_part}'
+            return sanitize_name_python_keywords(field_part)
 
         if base_name:
-            return f'{sanitize_identifier(base_name)}Enum'
+            return f'{sanitize_identifier(base_name, escape_keywords=False)}Enum'
 
         return 'AutoEnum'
 
@@ -735,7 +737,7 @@ class TypeGenerator(OpenAPIProcessor):
             if value is None:
                 continue
             if isinstance(value, str):
-                member_name = sanitize_identifier(value).upper()
+                member_name = sanitize_identifier(value, escape_keywords=False).upper()
                 if member_name and member_name[0].isdigit():
                     member_name = f'_{member_name}'
             else:
@@ -1710,9 +1712,8 @@ class TypeGenerator(OpenAPIProcessor):
         field_name: str | None = None,
     ) -> Type:
         if isinstance(schema, bool):
-            return self._boolean_schema_to_type(
-                schema, context=base_name or field_name or '<inline>'
-            )
+            context = '.'.join(part for part in (base_name, field_name) if part)
+            return self._boolean_schema_to_type(schema, context=context or '<inline>')
         if not isinstance(schema, Reference):
             return self._schema_to_type_uncached(schema, base_name, field_name)
 

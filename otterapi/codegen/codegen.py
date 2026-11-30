@@ -381,8 +381,9 @@ class Codegen(OpenAPIProcessor):
             The base URL to use for API requests.
 
         Raises:
-            ValueError: If no base URL can be determined or multiple servers
-                       are defined.
+            ConfigurationError: If no base URL can be determined.
+            UnsupportedFeatureError: If the document declares multiple servers
+                and no ``base_url`` is configured.
         """
         # Config base_url takes precedence
         if self.config.base_url:
@@ -1173,7 +1174,7 @@ class Codegen(OpenAPIProcessor):
         if self.openapi is not None and self._adapter.title():
             title = self._adapter.title()
             # Convert to PascalCase and add Client suffix
-            name = sanitize_identifier(title)
+            name = sanitize_identifier(title, escape_keywords=False)
             if not name.endswith('Client'):
                 name = f'{name}Client'
             return name

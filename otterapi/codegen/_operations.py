@@ -175,7 +175,7 @@ class OperationExtractor:
             ):
                 response_type = self.typegen.schema_to_type(
                     selected_media_type.schema_,
-                    base_name=f'{sanitize_identifier(operation.operationId or "")}Response',
+                    base_name=f'{sanitize_identifier(operation.operationId or "", escape_keywords=False)}Response',
                 )
 
             responses[status_code] = ResponseInfo(
@@ -532,7 +532,7 @@ class OperationExtractor:
         if selected_media_type.schema_ is not None:
             body_type = self.typegen.schema_to_type(
                 selected_media_type.schema_,
-                base_name=f'{sanitize_identifier(operation.operationId or "")}RequestBody',
+                base_name=f'{sanitize_identifier(operation.operationId or "", escape_keywords=False)}RequestBody',
             )
 
         resolved = self.config.request_body.for_path(path)

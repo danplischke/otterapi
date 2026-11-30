@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import re
+from pathlib import Path
 
 from pydantic import TypeAdapter
 
@@ -10,6 +12,7 @@ from otterapi.codegen.types import TypeGenerator
 from otterapi.codegen.utils import sanitize_identifier, sanitize_parameter_field_name
 from otterapi.openapi import UniversalOpenAPI
 from otterapi.openapi.v3_2.v3_2 import Discriminator, OpenAPI, Schema
+from otterapi.tests.helpers import generate
 
 MINIMAL_SPEC = {
     'openapi': '3.0.0',
@@ -175,6 +178,64 @@ def test_unified_sanitizers_handle_accents_keywords_and_env_names():
     assert sanitize_parameter_field_name('class!') == 'class_'
     assert sanitize_parameter_field_name('!!!') == 'field'
     assert sanitize_identifier('class') == 'class_'
+
+
+def test_keyword_escaping_does_not_leak_into_enum_members_or_name_fragments(
+    tmp_path: Path,
+):
+    # Keyword escaping applies to whole class names only: upper-cased enum
+    # members and prefixes/suffixes built from keywords are never keywords.
+    spec = {
+        'openapi': '3.0.3',
+        'info': {'title': 'Keywords', 'version': '1'},
+        'servers': [{'url': 'https://kw.test'}],
+        'paths': {
+            '/import': {
+                'post': {
+                    'operationId': 'import',
+                    'requestBody': {
+                        'content': {
+                            'application/json': {
+                                'schema': {'type': 'string', 'enum': ['csv', 'json']}
+                            }
+                        }
+                    },
+                    'responses': {
+                        '200': {
+                            'description': 'ok',
+                            'content': {
+                                'application/json': {
+                                    'schema': {'$ref': '#/components/schemas/Flight'}
+                                }
+                            },
+                        }
+                    },
+                }
+            }
+        },
+        'components': {
+            'schemas': {
+                'None': {'type': 'object', 'properties': {'id': {'type': 'integer'}}},
+                'Flight': {
+                    'type': 'object',
+                    'properties': {
+                        'owner': {'$ref': '#/components/schemas/None'},
+                        'class': {'type': 'string', 'enum': ['economy', 'first']},
+                        'op': {'type': 'string', 'enum': ['None', 'in', 'try', 'ok']},
+                    },
+                },
+            }
+        },
+    }
+    out = generate(spec, tmp_path / 'kw')
+    models = (out / 'models.py').read_text()
+    assert 'class FlightClass(' in models
+    assert 'class None_(' in models
+    for member in ('NONE', 'IN', 'TRY', 'OK'):
+        assert re.search(rf'^\s+{member} = ', models, re.MULTILINE), member
+    assert not re.search(r'^\s+(NONE|IN|TRY)_ = ', models, re.MULTILINE)
+    assert 'class importRequestBodyEnum(' in models
+    assert 'import_' not in models
 
 
 def test_nullable_string_enum_type_array_generates_str_enum_base():

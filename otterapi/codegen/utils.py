@@ -172,7 +172,7 @@ def to_env_var_name(name: str, *, default: str = '') -> str:
     return cleaned or default
 
 
-def sanitize_identifier(name: str) -> str:
+def sanitize_identifier(name: str, *, escape_keywords: bool = True) -> str:
     """Convert a string into a valid Python identifier.
 
     - Replace spaces and hyphens with underscores
@@ -180,6 +180,10 @@ def sanitize_identifier(name: str) -> str:
     - Ensure it doesn't start with a digit
     - Convert to PascalCase for class names
     - Escape Python keywords and reserved generated class names
+
+    Pass ``escape_keywords=False`` when the result is only a fragment of the
+    final name (a prefix, or an upper-cased enum member): escaping there would
+    leak a trailing ``_`` into names that can never be keywords.
     """
     if not name:
         return 'UnnamedType'
@@ -204,7 +208,8 @@ def sanitize_identifier(name: str) -> str:
     if not sanitized:
         return 'UnnamedType'
 
-    sanitized = sanitize_name_python_keywords(sanitized)
+    if escape_keywords:
+        sanitized = sanitize_name_python_keywords(sanitized)
 
     # Avoid clashing with Pydantic/typing names imported into the generated file
     if sanitized in _RESERVED_GENERATED_CLASS_NAMES:
