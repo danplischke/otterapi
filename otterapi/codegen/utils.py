@@ -88,33 +88,48 @@ def remove_accents(input_str):
 
 
 def sanitize_name_python_keywords(name: str) -> str:
-    if name in keyword.kwlist:
+    if keyword.iskeyword(name):
         return f'{name}_'
     return name
+
+
+def _snake_case_core(name: str) -> str:
+    """Convert ``name`` to ASCII ``lower_snake_case`` without keyword escaping."""
+    if not name:
+        return ''
+    ascii_name = remove_accents(name)
+    # Split camelCase / PascalCase boundaries and acronyms (HTTPResponse -> HTTP_Response)
+    result = re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', ascii_name)
+    result = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1_\2', result)
+    result = result.lower()
+    result = re.sub(r'[^a-z0-9]+', '_', result)
+    return re.sub(r'_+', '_', result).strip('_')
 
 
 def sanitize_parameter_field_name(name: str) -> str:
     """Sanitize parameter or field names to be valid Python identifiers.
 
-    - Replace spaces and hyphens with underscores
-    - Remove other invalid characters
-    - Ensure it doesn't start with a digit
+    - Strip accents and replace spaces/hyphens with underscores
+    - Remove non-ASCII/invalid identifier characters
+    - Ensure it doesn't start with a digit (prefix ``field_``)
+    - Escape Python keywords after normalization
     """
     if not name:
         raise ValueError('Name cannot be empty')
 
-    sanitized = sanitize_name_python_keywords(name)
-    sanitized = re.sub(r'[-\s]+', '_', remove_accents(sanitized))
+    sanitized = re.sub(r'[-\s]+', '_', remove_accents(name))
     # re.ASCII keeps \W equivalent to [^A-Za-z0-9_] (no Unicode letters)
     sanitized = re.sub(r'\W', '', sanitized, flags=re.ASCII)
 
-    if sanitized and sanitized[0].isdigit():
+    if not sanitized:
+        return 'field'
+    if sanitized[0].isdigit():
         sanitized = 'field_' + sanitized
-    return sanitized
+    return sanitize_name_python_keywords(sanitized)
 
 
 def to_snake_case(name: str) -> str:
-    """Convert a camelCase or PascalCase string to snake_case.
+    """Convert a camelCase or PascalCase string to a keyword-safe snake_case identifier.
 
     Args:
         name: The string to convert (e.g., 'getUserById', 'HTTPResponse').
@@ -124,21 +139,7 @@ def to_snake_case(name: str) -> str:
     """
     if not name:
         return name
-
-    # Handle acronyms and consecutive uppercase letters
-    # Insert underscore before uppercase letters that are followed by lowercase
-    # or before uppercase letters that follow lowercase letters
-    result = re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', name)
-    # Handle consecutive uppercase followed by lowercase (e.g., HTTPResponse -> HTTP_Response)
-    result = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1_\2', result)
-    # Convert to lowercase
-    result = result.lower()
-    # Replace any non-alphanumeric characters with underscores
-    result = re.sub(r'[^a-z0-9]+', '_', result)
-    # Remove leading/trailing underscores and collapse multiple underscores
-    result = re.sub(r'_+', '_', result).strip('_')
-
-    return sanitize_name_python_keywords(result)
+    return sanitize_name_python_keywords(_snake_case_core(name))
 
 
 def to_attribute_name(name: str) -> str:
@@ -155,6 +156,22 @@ def to_attribute_name(name: str) -> str:
     return result
 
 
+def to_module_name(name: str, *, default: str = 'module') -> str:
+    """Convert ``name`` into a valid lowercase Python module identifier."""
+    sanitized = to_snake_case(name)
+    if not sanitized:
+        return default
+    if sanitized[0].isdigit():
+        sanitized = '_' + sanitized
+    return sanitized
+
+
+def to_env_var_name(name: str, *, default: str = '') -> str:
+    """Convert ``name`` into an ``UPPER_SNAKE_CASE`` environment-variable stem."""
+    cleaned = _snake_case_core(name).upper()
+    return cleaned or default
+
+
 def sanitize_identifier(name: str) -> str:
     """Convert a string into a valid Python identifier.
 
@@ -162,6 +179,7 @@ def sanitize_identifier(name: str) -> str:
     - Remove other invalid characters
     - Ensure it doesn't start with a digit
     - Convert to PascalCase for class names
+    - Escape Python keywords and reserved generated class names
     """
     if not name:
         return 'UnnamedType'
@@ -185,6 +203,8 @@ def sanitize_identifier(name: str) -> str:
     # If empty after sanitization, return a default
     if not sanitized:
         return 'UnnamedType'
+
+    sanitized = sanitize_name_python_keywords(sanitized)
 
     # Avoid clashing with Pydantic/typing names imported into the generated file
     if sanitized in _RESERVED_GENERATED_CLASS_NAMES:

@@ -155,6 +155,28 @@ def test_sanitize_parameter_field_name_prefixes_digit_leading_names_with_field()
     assert sanitize_parameter_field_name('123abc') == 'field_123abc'
 
 
+def test_unified_sanitizers_handle_accents_keywords_and_env_names():
+    from otterapi.codegen.utils import (
+        to_attribute_name,
+        to_env_var_name,
+        to_module_name,
+        to_snake_case,
+    )
+
+    assert to_snake_case('caféName') == 'cafe_name'
+    assert to_snake_case('HTTPResponse') == 'http_response'
+    assert to_attribute_name('2fa') == 'n2fa'
+    assert to_module_name('UserProfiles') == 'user_profiles'
+    assert to_module_name('import') == 'import_'
+    assert to_module_name('123') == '_123'
+    assert to_module_name('---') == 'module'
+    assert to_env_var_name('apiKey') == 'API_KEY'
+    assert to_env_var_name('class') == 'CLASS'
+    assert sanitize_parameter_field_name('class!') == 'class_'
+    assert sanitize_parameter_field_name('!!!') == 'field'
+    assert sanitize_identifier('class') == 'class_'
+
+
 def test_nullable_string_enum_type_array_generates_str_enum_base():
     typegen = _typegen()
     enum_type = typegen.schema_to_type(

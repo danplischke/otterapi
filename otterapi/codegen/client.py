@@ -29,6 +29,7 @@ from otterapi.codegen.auth import (
     build_auth_init_args,
     build_auth_init_body,
 )
+from otterapi.codegen.utils import to_env_var_name
 
 _BASE_API_ERROR_SOURCE = '''\
 class BaseAPIError(Exception):
@@ -1424,11 +1425,8 @@ def _build_request_body(
 
 def log_env_var_name(client_name: str) -> str:
     """``PetStoreClient`` -> ``PET_STORE_LOG``: the variable that turns logging on."""
-    import re as _re
-
     stem = client_name.removesuffix('Client') or 'API'
-    words = _re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '_', stem)
-    cleaned = _re.sub(r'[^A-Za-z0-9]+', '_', words).strip('_').upper() or 'API'
+    cleaned = to_env_var_name(stem, default='API')
     if cleaned[0].isdigit():
         cleaned = f'API_{cleaned}'
     return f'{cleaned}_LOG'

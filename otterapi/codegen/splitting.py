@@ -26,7 +26,7 @@ from otterapi.codegen.emit import (
     build_endpoint_sink,
     build_endpoints_module_body,
 )
-from otterapi.codegen.utils import ModuleWriter
+from otterapi.codegen.utils import ModuleWriter, to_module_name
 
 if TYPE_CHECKING:
     from otterapi.codegen.types import Endpoint, Type
@@ -596,19 +596,8 @@ class ModuleMapResolver:
             return '_'.join(self._sanitize(s) for s in segments[:depth])
 
     def _sanitize(self, name: str) -> str:
-        """Sanitize a name to be a valid Python identifier."""
-        import keyword
-
-        sanitized = re.sub(r'[-\s]+', '_', name.lower())
-        sanitized = re.sub(r'[^a-z0-9_]', '', sanitized)
-
-        if sanitized and sanitized[0].isdigit():
-            sanitized = '_' + sanitized
-
-        if keyword.iskeyword(sanitized):
-            sanitized = sanitized + '_'
-
-        return sanitized or 'module'
+        """Sanitize a name to be a valid Python module identifier."""
+        return to_module_name(name)
 
 
 # =============================================================================

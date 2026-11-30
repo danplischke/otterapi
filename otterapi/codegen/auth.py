@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import ast
 import logging
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -44,7 +43,11 @@ from otterapi.codegen.ast_utils import (
     _subscript,
     _union_expr,
 )
-from otterapi.codegen.utils import sanitize_parameter_field_name, to_snake_case
+from otterapi.codegen.utils import (
+    sanitize_parameter_field_name,
+    to_env_var_name,
+    to_snake_case,
+)
 
 if TYPE_CHECKING:
     from otterapi.codegen._openapi_adapter import OpenAPIAdapter
@@ -108,8 +111,7 @@ class AuthScheme:
 
 def _env_var_name(prefix: str, scheme_name: str) -> str:
     """Build the environment variable name for *scheme_name*."""
-    upper = re.sub(r'[^0-9a-zA-Z]+', '_', to_snake_case(scheme_name)).upper()
-    upper = re.sub(r'_+', '_', upper).strip('_')
+    upper = to_env_var_name(scheme_name)
     return f'{prefix}_{upper}' if prefix else upper
 
 

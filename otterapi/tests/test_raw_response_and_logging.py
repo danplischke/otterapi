@@ -235,7 +235,7 @@ class TestLogging:
     [
         ('PetStoreClient', 'PET_STORE_LOG'),
         ('Client', 'API_LOG'),
-        ('HTTPBinClient', 'HTTPBIN_LOG'),
+        ('HTTPBinClient', 'HTTP_BIN_LOG'),
         ('3dApiClient', 'API_3D_API_LOG'),
     ],
 )
