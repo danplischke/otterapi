@@ -14,6 +14,7 @@ from typing import Any
 import httpx2
 import pytest
 
+from otterapi.exceptions import ConfigurationError
 from otterapi.tests.helpers import generate_package
 
 TOTAL = 23
@@ -280,3 +281,31 @@ def test_class_client_exposes_pages(tmp_path: Path, result_objects: bool) -> Non
     else:
         assert client.list_users_page(page_size=10).total == TOTAL
         assert [len(p) for p in client.list_users_pages(page_size=10)] == [10, 10, 3]
+
+
+def test_default_total_path_skips_responses_without_it(tmp_path: Path) -> None:
+    """Only /users has ``total``; the cursor and page endpoints must still work."""
+    pkg = _generate(
+        tmp_path, 'doc_total', pagination={**PAGINATION, 'default_total_path': 'total'}
+    )
+    endpoints = importlib.import_module('doc_total.endpoints')
+    client = _client(pkg.Client, Server())
+    assert len(list(endpoints.list_feed_iter(page_size=10, client=client))) == TOTAL
+    assert [len(p) for p in endpoints.list_feed_pages(page_size=10, client=client)] == [
+        10,
+        10,
+        3,
+    ]
+    assert endpoints.list_pages_page(page_size=10, client=client).total is None
+    assert endpoints.list_users_page(page_size=10, client=client).total == TOTAL
+
+
+def test_explicit_total_path_missing_from_response_is_an_error(
+    tmp_path: Path,
+) -> None:
+    endpoints = {**PAGINATION['endpoints']}
+    endpoints['list_feed'] = {**endpoints['list_feed'], 'total_path': 'total'}
+    with pytest.raises(ConfigurationError, match='list_feed.total_path'):
+        _generate(
+            tmp_path, 'bad_total', pagination={**PAGINATION, 'endpoints': endpoints}
+        )
