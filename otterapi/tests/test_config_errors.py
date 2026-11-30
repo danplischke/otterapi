@@ -113,3 +113,38 @@ class TestConfigValidationError:
         msg = str(exc.value)
         # Header should mention the count -- "2 errors", "3 errors", ...
         assert '2 error' in msg or '3 error' in msg or 'error' in msg
+
+    @pytest.mark.parametrize(
+        'doc_extra',
+        [
+            {'unknown_doc_field': True},
+            {'auth': {'unknown_auth_field': 1}},
+            {'request_body': {'unknown_body_field': True}},
+        ],
+    )
+    def test_document_auth_and_request_body_forbid_extra_fields(
+        self, tmp_path: Path, doc_extra: dict
+    ):
+        bad = {
+            'documents': [{'source': 'spec.json', 'output': './out', **doc_extra}],
+        }
+        path = _write(tmp_path, 'otter.yaml', bad)
+        with pytest.raises(ConfigValidationError):
+            get_config(str(path))
+
+    def test_env_overrides_apply_to_file_loaded_config(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        good = {
+            'documents': [{'source': 'spec.json', 'output': './out'}],
+            'format_output': True,
+            'lenient': False,
+        }
+        path = _write(tmp_path, 'otter.yaml', good)
+        monkeypatch.setenv('OTTER_FORMAT_OUTPUT', 'false')
+        monkeypatch.setenv('OTTER_LENIENT', 'true')
+        # Unrelated client-auth env var must not break config validation.
+        monkeypatch.setenv('OTTER_API_KEY', 'secret')
+        cfg = get_config(str(path))
+        assert cfg.format_output is False
+        assert cfg.lenient is True
