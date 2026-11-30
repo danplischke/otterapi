@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import importlib
 import sys
-from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
 
 from otterapi.codegen.codegen import Codegen
 from otterapi.config import DocumentConfig
+from otterapi.tests.helpers import GOLDEN
 
-_SPEC = Path(__file__).parent / 'fixtures' / 'golden' / 'constraints' / 'spec.yaml'
+_SPEC = GOLDEN / 'constraints' / 'spec.yaml'
 
 
 def _load_generated_models(tmp_path_factory):
