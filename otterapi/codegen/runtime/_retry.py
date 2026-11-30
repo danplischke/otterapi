@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from typing import Any
 
@@ -18,6 +19,11 @@ def _compute_backoff_delay(attempt: int, factor: float, response: Any) -> float:
         if retry_after is not None:
             try:
                 delay = float(retry_after)
+            except ValueError:
+                delay = -1.0
+            # Negative, NaN or infinite values would make time.sleep() raise or
+            # asyncio.sleep() hang, so treat them like an unparseable header.
+            if math.isfinite(delay) and delay >= 0:
                 logger.warning(
                     'Retry-After header present; sleeping %.1fs before retry attempt %d '
                     '(status=%s)',
@@ -26,11 +32,10 @@ def _compute_backoff_delay(attempt: int, factor: float, response: Any) -> float:
                     status,
                 )
                 return delay
-            except ValueError:
-                logger.debug(
-                    'Unrecognised Retry-After value %r; falling back to exponential backoff',
-                    retry_after,
-                )
+            logger.debug(
+                'Unrecognised Retry-After value %r; falling back to exponential backoff',
+                retry_after,
+            )
     delay = min(factor * (2**attempt), 60.0)
     logger.debug(
         'Retry attempt %d: sleeping %.1fs (status=%s)',
