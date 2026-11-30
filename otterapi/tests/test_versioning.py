@@ -161,7 +161,7 @@ class TestVersionRouting:
         generate(tmp_path, 'fallback', **{**VERSIONED, 'module_split': split})
         root = tmp_path / 'fallback'
         modules = sorted(
-            str(p.relative_to(root))
+            p.relative_to(root).as_posix()
             for p in root.rglob('*.py')
             if '_' not in p.name[:1]
         )
