@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -220,7 +221,7 @@ class TestLogging:
         result = subprocess.run(
             [sys.executable, '-c', script],
             cwd=tmp_path,
-            env={'PATH': '', env_var: 'debug'},
+            env={**os.environ, env_var: 'debug'},
             capture_output=True,
             text=True,
             check=True,

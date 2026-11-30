@@ -14,9 +14,9 @@ import pytest
 
 from otterapi.codegen.codegen import Codegen
 from otterapi.config import DocumentConfig
-from otterapi.tests.helpers import import_fresh
+from otterapi.tests.helpers import GOLDEN, import_fresh
 
-SPEC = Path(__file__).parent / 'fixtures' / 'golden' / 'constraints' / 'spec.yaml'
+SPEC = GOLDEN / 'constraints' / 'spec.yaml'
 
 
 def _generate_into(target: Path) -> None:

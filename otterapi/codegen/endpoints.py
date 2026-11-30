@@ -23,9 +23,10 @@ import ast
 import copy
 import re
 import textwrap
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Literal, Self, cast
+from typing import TYPE_CHECKING, Literal, Self, TypedDict, cast
 
 from otterapi.codegen.ast_utils import (
     HTTP_MODULE,
@@ -101,8 +102,8 @@ class _StyleSpec:
         knob_type: Its type (``int`` / ``str``), always ``| None``.
         knob_default: Passed for an unset knob (``offset or 0``); None passes
             the knob as is.
-        start_key / size_key: The ``PaginationMethodConfig`` attributes naming
-            the spec's position and page-size parameters.
+        start_param / size_param: Read the spec's position and page-size
+            parameter names from a ``PaginationMethodConfig``.
         runtime: The item-level runtime helpers, ``paginate_<runtime>`` /
             ``iterate_<runtime>``, which take the start as ``start_<runtime>``.
         fetcher: The page-level runtime helper, which takes it as ``knob``.
@@ -111,23 +112,23 @@ class _StyleSpec:
     knob: str
     knob_type: str
     knob_default: int | None
-    start_key: str
-    size_key: str
+    start_param: Callable[[PaginationMethodConfig], str]
+    size_param: Callable[[PaginationMethodConfig], str]
     runtime: str
     fetcher: str
 
 
 _STYLES: dict[PaginationStyle, _StyleSpec] = {
     PaginationStyle.OFFSET: _StyleSpec(
-        'offset', 'int', 0, 'offset_param', 'limit_param',
+        'offset', 'int', 0, lambda c: c.offset_param, lambda c: c.limit_param,
         'offset', 'fetch_offset_page',
     ),
     PaginationStyle.CURSOR: _StyleSpec(
-        'cursor', 'str', None, 'cursor_param', 'limit_param',
+        'cursor', 'str', None, lambda c: c.cursor_param, lambda c: c.limit_param,
         'cursor', 'fetch_cursor_page',
     ),
     PaginationStyle.PAGE: _StyleSpec(
-        'page', 'int', 1, 'page_param', 'per_page_param',
+        'page', 'int', 1, lambda c: c.page_param, lambda c: c.per_page_param,
         'page', 'fetch_numbered_page',
     ),
 }  # fmt: skip
@@ -177,9 +178,9 @@ def pagination_fields(
     if spec is None:
         return []
     config = pagination_config or PaginationMethodConfig()
-    fields = [(getattr(config, spec.start_key), '_start', config.cursor_location)]
+    fields = [(spec.start_param(config), '_start', config.cursor_location)]
     if not pagination_omits_page_size(pagination_style, config):
-        fields.append((getattr(config, spec.size_key), '_size', config.limit_location))
+        fields.append((spec.size_param(config), '_size', config.limit_location))
     return fields
 
 
@@ -196,7 +197,7 @@ def pagination_owned_param_names(
     if spec is None:
         return set()
     config = pagination_config or PaginationMethodConfig()
-    return {getattr(config, spec.start_key), getattr(config, spec.size_key)}
+    return {spec.start_param(config), spec.size_param(config)}
 
 
 def strip_pagination_body_fields(
@@ -858,6 +859,31 @@ class EndpointFunctionConfig:
     # The ``_with_response`` variant: return a RawResponse wrapping the HTTP
     # response, with ``parse()`` yielding what the plain function returns.
     with_response: bool = False
+
+
+class EndpointVariantFields(TypedDict, total=False):
+    """The ``EndpointFunctionConfig`` fields that differ between variants.
+
+    Everything except what the endpoint itself fixes (name, method, path,
+    parameters, body, docs) and ``is_async``.
+    """
+
+    response_type: Type | None
+    response_infos: list[ResponseInfo] | None
+    dataframe_library: DataFrameLibrary | None
+    dataframe_path: str | None
+    pagination_style: PaginationStyle | None
+    pagination_config: PaginationMethodConfig | None
+    is_iterator: bool
+    page_mode: Literal['page', 'pages'] | None
+    is_paginated_dataframe: bool
+    item_type_ast: ast.expr | None
+    item_type_imports: dict[str, set[str]] | None
+    unwrap_data_path: str | None
+    unwrap_type_ast: ast.expr | None
+    unwrap_type_imports: dict[str, set[str]] | None
+    response_type_imports: dict[str, set[str]] | None
+    with_response: bool
 
 
 # =============================================================================

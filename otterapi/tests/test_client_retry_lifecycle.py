@@ -16,9 +16,9 @@ from unittest.mock import patch
 import httpx2
 import pytest
 
-from otterapi.tests.helpers import generate, import_fresh
+from otterapi.tests.helpers import GOLDEN, generate, import_fresh
 
-SPEC = Path(__file__).parent / 'fixtures' / 'golden' / 'constraints' / 'spec.yaml'
+SPEC = GOLDEN / 'constraints' / 'spec.yaml'
 
 
 def _generate(target: Path) -> None:
