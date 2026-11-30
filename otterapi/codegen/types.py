@@ -565,6 +565,12 @@ class TypeGenerator(OpenAPIProcessor):
     _building: list[str] = dataclasses.field(default_factory=list, init=False)
     # Names of models that participate in a reference cycle (need model_rebuild).
     _cyclic: set[str] = dataclasses.field(default_factory=set, init=False)
+
+    @property
+    def cyclic_models(self) -> frozenset[str]:
+        """Names of generated models that participate in a reference cycle."""
+        return frozenset(self._cyclic)
+
     # Names of *union* schemas (anyOf/oneOf) currently being expanded. A named
     # union is inlined (it has no cached class to break a cycle on), so a variant
     # that refs back to it would recurse forever; this tracks in-progress unions

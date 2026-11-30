@@ -23,6 +23,7 @@ from otterapi.codegen.ast_utils import (
     _class_def,
     _name,
     _union_expr,
+    merge_imports,
 )
 from otterapi.codegen.auth import AuthScheme, collect_auth_schemes
 from otterapi.codegen.client import (
@@ -348,9 +349,7 @@ class Codegen(OpenAPIProcessor):
         self.config = config
         self.openapi: OpenAPIv3_2 | None = None
         self.typegen: TypeGenerator | None = None
-        #: Sinks of the endpoint module(s) written by the last ``generate()``;
-        #: the class-style layout writer wraps their function defs.
-        self._endpoint_sinks: list[EmitSink] = []
+        self._cached_adapter: Any = None
         self._schema_loader = schema_loader or SchemaLoader(lenient=lenient)
         self.format_output = format_output
         self.validate_output = validate_output
@@ -361,8 +360,9 @@ class Codegen(OpenAPIProcessor):
     def _adapter(self):
         """Facade over ``self.openapi`` that hides the parser's attribute shape.
 
-        Constructed lazily on first use so subclasses / tests that swap in
-        a different ``openapi`` after construction still work.
+        Cached per ``self.openapi`` instance so repeated accesses reuse the
+        adapter while subclasses / tests that swap ``openapi`` still get a
+        fresh one.
         """
         from otterapi.codegen._openapi_adapter import OpenAPIAdapter
 
@@ -370,7 +370,12 @@ class Codegen(OpenAPIProcessor):
             raise RuntimeError(
                 'Codegen.openapi is not loaded yet; call _load_schema() first.'
             )
-        return OpenAPIAdapter(self.openapi)
+        if (
+            self._cached_adapter is None
+            or self._cached_adapter._doc is not self.openapi
+        ):
+            self._cached_adapter = OpenAPIAdapter(self.openapi)
+        return self._cached_adapter
 
     def _load_schema(self) -> None:
         """Load and parse the OpenAPI schema from the configured source.
@@ -1172,21 +1177,17 @@ class Codegen(OpenAPIProcessor):
 
     def _generate_endpoint_file(
         self, path: UPath, endpoints: list[Endpoint]
-    ) -> set[str]:
+    ) -> tuple[set[str], list[EmitSink]]:
         """Generate the endpoints Python file with standalone functions.
 
-        Returns the set of exported function names so callers can pass them
-        directly to ``_generate_init_file`` without recomputing.
-
-        The per-endpoint emission is delegated to the shared, layout-agnostic
-        core in :mod:`otterapi.codegen.emit`, which the split-module writer uses
-        too.
+        Returns ``(exported_names, sinks)`` so callers can pass them directly
+        to ``_generate_init_file`` and ``_generate_client_layout_file`` without
+        recomputing or relying on hidden instance state.
         """
         assert self.typegen is not None
         emit_config = EmitConfig.from_document(self.config)
         resolver = TypeResolver(self.typegen.types)
         sink = build_endpoint_sink(endpoints, emit_config, resolver)
-        self._endpoint_sinks = [sink]
         body, names = build_endpoints_module_body(
             endpoints,
             emit_config,
@@ -1202,13 +1203,14 @@ class Codegen(OpenAPIProcessor):
             validate_code=self.validate_output,
             http_module=self.config.http_library,
         )
-        return set(names)
+        return set(names), [sink]
 
     def _generate_client_layout_file(
         self,
         directory: UPath,
         endpoints: list[Endpoint],
         *,
+        sinks: list[EmitSink] | None = None,
         module_of: dict[str, str] | None = None,
     ) -> None:
         """Emit ``_clients.py`` with ``Client`` / ``AsyncClient`` classes.
@@ -1224,21 +1226,21 @@ class Codegen(OpenAPIProcessor):
         """
         assert self.typegen is not None
         resolver = TypeResolver(self.typegen.types)
-        # The endpoint module(s) were just written; wrap the function defs
-        # their sinks already hold rather than running every feature builder
-        # over every endpoint a second time.
-        sinks = self._endpoint_sinks or [
+        # Wrap the function defs the endpoint sinks already hold rather than
+        # running every feature builder over every endpoint a second time.
+        active_sinks = sinks or [
             build_endpoint_sink(
                 endpoints, EmitConfig.from_document(self.config), resolver
             )
         ]
-        function_defs = [fn for sink in sinks for fn in endpoint_function_defs(sink)]
+        function_defs = [
+            fn for sink in active_sinks for fn in endpoint_function_defs(sink)
+        ]
         owner_of: dict[str, Endpoint] = {}
         sink_imports: dict[str, set[str]] = {}
-        for sink in sinks:
+        for sink in active_sinks:
             owner_of.update(sink.owners)
-            for module, names in sink.imports.as_dict().items():
-                sink_imports.setdefault(module, set()).update(names)
+            merge_imports(sink_imports, sink.imports.as_dict())
         endpoints_module = self.config.endpoints_file.replace('.py', '')
         # BaseClient.__init__ assigns one attribute per auth scheme; a method
         # or resource accessor of that name must not shadow it.
@@ -1427,7 +1429,7 @@ class Codegen(OpenAPIProcessor):
             if self.typegen.pydantic_version == 1
             else 'model_rebuild'
         )
-        cyclic: set[str] = getattr(self.typegen, '_cyclic', set())
+        cyclic = self.typegen.cyclic_models
         stmts: list[ast.stmt] = []
         for model_name in sorted(cyclic):
             if model_name in all_names:
@@ -1593,53 +1595,67 @@ class Codegen(OpenAPIProcessor):
         generated_files: list[str] = []
         output_name = self.config.output
 
+        # Stage 1: extract endpoints (also registers inline request/response/
+        # parameter schemas on self.typegen).
         endpoints = self._generate_endpoints()
 
+        # Stage 2: emit models.py (depends on Stage 1 having registered all
+        # inline models).
         models_file = directory / self.config.models_file
         self._generate_models_file(models_file)
         generated_files.append(f'{output_name}/{self.config.models_file}')
 
         base_url = self._resolve_base_url()
 
+        # Stage 3: emit enabled runtime helper modules (_pagination, _export, ...).
         for written in write_enabled_features(self.config, directory, all_features()):
             generated_files.append(f'{output_name}/{written.name}')
 
-        # Generate client class
         client_name = self._get_client_class_name()
-
         client_style = self.config.client_style
 
-        # Check if module splitting is enabled
+        # Stage 4: emit endpoint module(s) (split or single-file).
         split_modules: list = []
+        endpoint_sinks: list[EmitSink] = []
+        endpoint_names: set[str] = set()
         if self.generate_endpoints:
             if self.config.module_split.enabled:
-                split_files, split_modules = self._generate_split_endpoints(
+                (
+                    split_files,
+                    split_modules,
+                    endpoint_sinks,
+                ) = self._generate_split_endpoints(
                     directory, models_file, endpoints, client_name
                 )
                 generated_files.extend(split_files)
             else:
                 endpoints_file = directory / self.config.endpoints_file
-                endpoint_names = self._generate_endpoint_file(endpoints_file, endpoints)
+                endpoint_names, endpoint_sinks = self._generate_endpoint_file(
+                    endpoints_file, endpoints
+                )
                 generated_files.append(f'{output_name}/{self.config.endpoints_file}')
-        else:
-            endpoint_names = set()
 
+        # Stage 5: emit _client.py, client.py stub, and optional _clients.py.
         client_files = self._generate_client_file(
             directory, endpoints, base_url, client_name
         )
         generated_files.extend(client_files)
 
-        # In client_style="client"/"resource", additionally emit Client /
-        # AsyncClient classes whose methods delegate to the generated free
-        # functions (routed to their split module when splitting is enabled).
         if self.generate_endpoints and client_style in ('client', 'resource'):
-            module_of = None
-            if self.config.module_split.enabled:
-                module_of = self._split_module_of(split_modules)
-            self._generate_client_layout_file(directory, endpoints, module_of=module_of)
+            module_of = (
+                self._split_module_of(split_modules)
+                if self.config.module_split.enabled
+                else None
+            )
+            self._generate_client_layout_file(
+                directory,
+                endpoints,
+                sinks=endpoint_sinks,
+                module_of=module_of,
+            )
             generated_files.append(f'{output_name}/_clients.py')
 
-        # Write __init__.py only if not using module splitting (splitting handles its own __init__.py)
+        # Stage 6: emit package __init__.py (split mode writes its own) and py.typed.
         if not self.config.module_split.enabled:
             self._generate_init_file(directory, endpoint_names, client_name)
             generated_files.append(f'{output_name}/__init__.py')
@@ -1819,7 +1835,7 @@ class Codegen(OpenAPIProcessor):
         models_file: UPath,
         endpoints: list[Endpoint],
         client_class_name: str,
-    ) -> tuple[list[str], list]:
+    ) -> tuple[list[str], list, list[EmitSink]]:
         """Generate split endpoint modules based on configuration.
 
         Args:
@@ -1881,7 +1897,7 @@ class Codegen(OpenAPIProcessor):
             tree=tree,
             typegen_types=self.typegen.types,
         )
-        self._endpoint_sinks = list(emitter.emitted_sinks)
+        emitted_sinks = list(emitter.emitted_sinks)
 
         # Collect generated file paths
         output_name = self.config.output
@@ -1895,7 +1911,7 @@ class Codegen(OpenAPIProcessor):
         # Add __init__.py files
         generated_files.append(f'{output_name}/__init__.py')
 
-        return generated_files, emitted
+        return generated_files, emitted, emitted_sinks
 
     def _get_client_class_name(self) -> str:
         """Get the client class name from config or derive from API title."""
