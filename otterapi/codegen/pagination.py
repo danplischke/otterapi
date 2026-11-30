@@ -45,7 +45,8 @@ def generate_pagination_module(output_dir: Path | UPath) -> Path | UPath:
 
     file_path = output_dir / '_pagination.py'
     file_path.write_text(
-        files('otterapi.codegen.runtime').joinpath('_pagination.py').read_text('utf-8')
+        files('otterapi.codegen.runtime').joinpath('_pagination.py').read_text('utf-8'),
+        encoding='utf-8',
     )
 
     return file_path

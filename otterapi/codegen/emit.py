@@ -52,6 +52,7 @@ from otterapi.codegen.ast_utils import (
     _all,
     _name,
     annotation_includes_none,
+    list_item_type,
     strip_optional,
 )
 from otterapi.codegen.dataframes import get_dataframe_config_for_endpoint
@@ -180,20 +181,8 @@ class TypeResolver:
 
     @staticmethod
     def _list_item_type(type_ast: ast.expr | None) -> ast.expr | None:
-        """Return the item-type AST if ``type_ast`` is ``list[ItemType]``, else None.
-
-        Sees through an optional wrapper so ``list[X] | None`` still yields ``X``.
-        """
-        if type_ast is None:
-            return None
-        type_ast = strip_optional(type_ast)
-        if (
-            isinstance(type_ast, ast.Subscript)
-            and isinstance(type_ast.value, ast.Name)
-            and type_ast.value.id == 'list'
-        ):
-            return type_ast.slice
-        return None
+        """Return the item-type AST if ``type_ast`` is ``list[ItemType]``, else None."""
+        return list_item_type(type_ast)
 
     def item_type_ast(
         self, endpoint: Endpoint, data_path: str | None = None

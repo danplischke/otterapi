@@ -26,7 +26,6 @@ from otterapi.codegen.ast_utils import (
 )
 from otterapi.codegen.auth import AuthScheme, collect_auth_schemes
 from otterapi.codegen.client import (
-    _exported_error_names,
     build_logging_setup,
     generate_api_error_hierarchy,
     generate_base_client_class,
@@ -56,6 +55,7 @@ from otterapi.codegen.types import (
     TypeGenerator,
 )
 from otterapi.codegen.utils import (
+    EXPORTED_ERROR_NAMES,
     OpenAPIProcessor,
     is_url,
     sanitize_identifier,
@@ -1780,7 +1780,7 @@ class Codegen(OpenAPIProcessor):
             body,
             all_names,
             '_client',
-            [f'Base{client_class_name}', *_exported_error_names()],
+            [f'Base{client_class_name}', *EXPORTED_ERROR_NAMES],
         )
 
         # Re-export runtime helpers from enabled feature modules.
@@ -1848,7 +1848,7 @@ class Codegen(OpenAPIProcessor):
         root_reexports: list[ast.stmt] = []
         root_reexport_names: list[str] = []
         self._add_reexport(
-            root_reexports, root_reexport_names, '_client', _exported_error_names()
+            root_reexports, root_reexport_names, '_client', list(EXPORTED_ERROR_NAMES)
         )
         self._add_feature_reexports(root_reexports, root_reexport_names)
 
@@ -1969,7 +1969,7 @@ class Codegen(OpenAPIProcessor):
 
         # Add __all__ export (include the full per-status error hierarchy
         # so users can ``from .<pkg>._client import NotFoundError`` etc.).
-        body.append(_all(sorted([base_client_name, *_exported_error_names()])))
+        body.append(_all(sorted([base_client_name, *EXPORTED_ERROR_NAMES])))
         body.extend(logging_stmts)
 
         # Add the BaseAPIError + per-status subclass hierarchy.
@@ -2002,7 +2002,7 @@ class Codegen(OpenAPIProcessor):
                 base_class_name=base_client_name,
                 module_name='_client',
             )
-            user_client_file.write_text(stub_content)
+            user_client_file.write_text(stub_content, encoding='utf-8')
             generated_files.append(f'{output_name}/client.py')
 
         return generated_files

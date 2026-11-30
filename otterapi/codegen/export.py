@@ -36,6 +36,7 @@ from otterapi.codegen.ast_utils import (
     _name,
     _subscript,
     _union_expr,
+    merge_imports,
 )
 
 if TYPE_CHECKING:
@@ -70,7 +71,8 @@ def generate_export_module(output_dir: Path | UPath) -> Path | UPath:
     output_dir.mkdir(parents=True, exist_ok=True)
     file_path = output_dir / '_export.py'
     file_path.write_text(
-        files('otterapi.codegen.runtime').joinpath('_export.py').read_text('utf-8')
+        files('otterapi.codegen.runtime').joinpath('_export.py').read_text('utf-8'),
+        encoding='utf-8',
     )
     return file_path
 
@@ -489,10 +491,8 @@ def _build_export_function(
         'typing': {'Any', 'Literal'},
         '._export': {'export_async' if (is_async and is_paginated) else 'export'},
     }
-    for module, names in (signature.imports or {}).items():
-        imports.setdefault(module, set()).update(names)
-    for module, names in (item_type_imports or {}).items():
-        imports.setdefault(module, set()).update(names)
+    merge_imports(imports, signature.imports)
+    merge_imports(imports, item_type_imports)
 
     return func_ast, imports
 

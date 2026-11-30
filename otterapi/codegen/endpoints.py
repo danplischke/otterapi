@@ -37,6 +37,7 @@ from otterapi.codegen.ast_utils import (
     _subscript,
     _union_expr,
     annotation_includes_none,
+    merge_imports,
 )
 from otterapi.codegen.pagination import PaginationMethodConfig
 from otterapi.config import PaginationStyle
@@ -299,10 +300,7 @@ class FunctionSignatureBuilder:
 
     def _merge_imports(self, imports: ImportDict) -> None:
         """Merge imports from another ImportDict."""
-        for module, names in imports.items():
-            if module not in self._imports:
-                self._imports[module] = set()
-            self._imports[module].update(names)
+        merge_imports(self._imports, imports)
 
     def add_parameters(self, parameters: list[Parameter] | None) -> Self:
         """Add endpoint parameters to the signature.
@@ -336,9 +334,7 @@ class FunctionSignatureBuilder:
                 # The OpenAPI schema may already encode nullability (nullable:true
                 # or type:[..., null]), in which case schema_to_type emits
                 # `T | None` and we must not add a second `| None`.
-                from otterapi.codegen.types import _binop_includes_none
-
-                if _binop_includes_none(annotation):
+                if annotation_includes_none(annotation):
                     optional_annotation = annotation
                 else:
                     optional_annotation = _union_expr(
@@ -899,10 +895,7 @@ class EndpointFunctionFactory:
 
     def _merge_imports(self, imports: ImportDict) -> None:
         """Merge imports from another ImportDict."""
-        for module, names in imports.items():
-            if module not in self._imports:
-                self._imports[module] = set()
-            self._imports[module].update(names)
+        merge_imports(self._imports, imports)
 
     def build(self) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ImportDict]:
         """Build the endpoint function based on configuration.
@@ -1825,9 +1818,8 @@ def flattened_body_args(
     # referenced enums). Registering the whole set is deliberately optimistic
     # -- write_mod prunes whatever the module ends up not using.
     if body.type:
-        for source in (body.type.annotation_imports, body.type.implementation_imports):
-            for module, names in source.items():
-                imports.setdefault(module, set()).update(names)
+        merge_imports(imports, body.type.annotation_imports)
+        merge_imports(imports, body.type.implementation_imports)
 
     args: list[ast.arg] = []
     kwonlyargs: list[ast.arg] = []

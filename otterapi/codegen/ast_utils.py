@@ -197,11 +197,14 @@ def annotation_includes_none(type_ast: 'ast.expr | None') -> bool:
     """True if the annotation admits ``None``.
 
     Recognises ``X | None`` (BinOp chain), ``Optional[X]`` and
-    ``Union[..., None]`` (Subscript forms), and a bare ``None`` constant.
+    ``Union[..., None]`` (Subscript forms), and a bare ``None`` constant or
+    ``ast.Name('None')``.
     """
     if type_ast is None:
         return False
-    if isinstance(type_ast, ast.Constant) and type_ast.value is None:
+    if (isinstance(type_ast, ast.Constant) and type_ast.value is None) or (
+        isinstance(type_ast, ast.Name) and type_ast.id == 'None'
+    ):
         return True
     if isinstance(type_ast, ast.BinOp) and isinstance(type_ast.op, ast.BitOr):
         return annotation_includes_none(type_ast.left) or annotation_includes_none(
@@ -218,6 +221,33 @@ def annotation_includes_none(type_ast: 'ast.expr | None') -> bool:
             )
             return any(annotation_includes_none(elt) for elt in elts)
     return False
+
+
+def list_item_type(type_ast: 'ast.expr | None') -> 'ast.expr | None':
+    """Return the item-type AST if ``type_ast`` is ``list[ItemType]``, else None.
+
+    Sees through an optional wrapper so ``list[X] | None`` still yields ``X``.
+    """
+    if type_ast is None:
+        return None
+    unwrapped = strip_optional(type_ast)
+    if (
+        isinstance(unwrapped, ast.Subscript)
+        and isinstance(unwrapped.value, ast.Name)
+        and unwrapped.value.id == 'list'
+    ):
+        return unwrapped.slice
+    return None
+
+
+def merge_imports(
+    target: dict[str, set[str]], source: dict[str, set[str]] | None
+) -> None:
+    """Merge ``source`` ``{module: {names}}`` imports into ``target`` in place."""
+    if not source:
+        return
+    for module, names in source.items():
+        target.setdefault(module, set()).update(names)
 
 
 def strip_optional(type_ast: ast.expr) -> ast.expr:
@@ -400,10 +430,7 @@ class ImportCollector:
             imports: Dictionary mapping module names to sets of imported names.
                     Example: {'typing': {'List', 'Dict'}, 'pydantic': {'BaseModel'}}
         """
-        for module, names in imports.items():
-            if module not in self._imports:
-                self._imports[module] = set()
-            self._imports[module].update(names)
+        merge_imports(self._imports, imports)
 
     def as_dict(self) -> dict[str, set[str]]:
         """Return a copy of the collected ``{module: {names}}`` mapping."""

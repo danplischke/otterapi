@@ -21,6 +21,7 @@ from otterapi.codegen.ast_utils import (
     _name,
     _subscript,
     _union_expr,
+    merge_imports,
 )
 from otterapi.codegen.auth import (
     AuthScheme,
@@ -28,7 +29,6 @@ from otterapi.codegen.auth import (
     build_auth_init_args,
     build_auth_init_body,
 )
-from otterapi.codegen.utils import EXPORTED_ERROR_NAMES
 
 # Prefix used when building `f'HTTP {status_code} ...'` error messages in generated code
 _HTTP_ERROR_PREFIX = 'HTTP '
@@ -582,11 +582,6 @@ def _resolve_error_class(status_code: int, default: type[BaseAPIError]) -> type[
 '''
 
 
-def _exported_error_names() -> list[str]:
-    """Names of every emitted error class for ``__all__`` re-export."""
-    return list(EXPORTED_ERROR_NAMES)
-
-
 def generate_api_error_hierarchy() -> list[ast.stmt]:
     """Emit ``BaseAPIError`` plus the per-status-code subclass hierarchy.
 
@@ -686,8 +681,8 @@ def generate_base_client_class(
     # Build _apply_auth method (None when the document declares no schemes)
     apply_auth_method, auth_imports = build_apply_auth_method(auth_schemes)
     _, auth_init_imports = build_auth_init_body(auth_schemes)
-    _merge_imports(imports, auth_imports)
-    _merge_imports(imports, auth_init_imports)
+    merge_imports(imports, auth_imports)
+    merge_imports(imports, auth_init_imports)
 
     # Build lifecycle methods
     lifecycle_methods = _build_lifecycle_methods()
@@ -1978,14 +1973,6 @@ def build_logging_setup(
         ),
     ]
     return stmts, {'._logging': {'configure_from_env'}}
-
-
-def _merge_imports(target: ImportDict, source: ImportDict) -> None:
-    """Merge source imports into target imports."""
-    for module, names in source.items():
-        if module not in target:
-            target[module] = set()
-        target[module].update(names)
 
 
 def generate_client_stub(
