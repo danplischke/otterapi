@@ -433,7 +433,7 @@ class Codegen(OpenAPIProcessor):
 
             if (
                 is_json_media_type(selected_content_type)
-                and selected_media_type.schema_
+                and selected_media_type.schema_ is not None
             ):
                 assert self.typegen is not None
                 response_type = self.typegen.schema_to_type(
@@ -725,7 +725,7 @@ class Codegen(OpenAPIProcessor):
         param_type = None
         style, explode = _resolve_param_serialization(param)
 
-        if param.schema_:
+        if param.schema_ is not None:
             assert self.typegen is not None
             param_type = self.typegen.schema_to_type(param.schema_)
         elif param.content:
@@ -830,7 +830,7 @@ class Codegen(OpenAPIProcessor):
         )
 
         body_type = None
-        if selected_media_type.schema_:
+        if selected_media_type.schema_ is not None:
             assert self.typegen is not None
             body_type = self.typegen.schema_to_type(
                 selected_media_type.schema_,

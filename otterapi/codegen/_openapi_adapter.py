@@ -83,7 +83,7 @@ class OpenAPIAdapter:
 
     # -- Components ---------------------------------------------------
 
-    def components_schemas(self) -> dict[str, Schema | Reference]:
+    def components_schemas(self) -> dict[str, Schema | Reference | bool]:
         components = self._doc.components
         if components is None or components.schemas is None:
             return {}
