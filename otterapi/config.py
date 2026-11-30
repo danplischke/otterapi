@@ -298,7 +298,10 @@ class PaginationConfig(BaseModel):
 
     default_total_path: str | None = Field(
         default=None,
-        description='Default JSON path to total count in response.',
+        description=(
+            'Default JSON path to total count in response. Ignored for '
+            'endpoints whose response has no such field.'
+        ),
     )
 
     # Default parameter names
