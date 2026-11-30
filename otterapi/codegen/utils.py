@@ -300,6 +300,10 @@ def format_source(source: str) -> str:
             input=source,
             capture_output=True,
             text=True,
+            # ruff reads and writes UTF-8; the locale default (cp1252 on
+            # Windows) made it reject any non-ASCII source, silently
+            # skipping formatting.
+            encoding='utf-8',
         )
         if result.returncode == 0:
             return _add_blank_lines(result.stdout)
