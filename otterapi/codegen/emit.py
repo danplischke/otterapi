@@ -42,7 +42,7 @@ import ast
 import fnmatch
 import logging
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, cast
 
 from otterapi.codegen.ast_utils import (
@@ -413,6 +413,45 @@ def _warn_if_looks_paginated(
     )
 
 
+def _drop_absent_count_paths(
+    endpoint: Endpoint,
+    pag_config: PaginationMethodConfig,
+    pagination: PaginationConfig,
+    resolver: TypeResolver,
+) -> PaginationMethodConfig:
+    """Clear ``total_path`` / ``total_pages_path`` the response doesn't have.
+
+    A document-wide ``default_total_path`` reaches every paginated endpoint, so
+    one the response lacks is skipped; a missing per-endpoint path is an error.
+    Unresolvable types keep the path.
+    """
+    endpoint_config = pagination.endpoints.get(endpoint.config_name)
+
+    def checked(key: str, path: str | None) -> str | None:
+        if not path or resolver.field_path_status(endpoint, path) != 'absent':
+            return path
+        if endpoint_config is not None and getattr(endpoint_config, key):
+            raise ConfigurationError(
+                f'pagination.endpoints.{endpoint.config_name}.{key} {path!r} does '
+                f'not exist on the response of {endpoint.method.upper()} '
+                f'{endpoint.path}',
+                field=f'pagination.endpoints.{endpoint.config_name}.{key}',
+            )
+        logger.debug(
+            'Not reading a %s from %s: its response has no %r field',
+            key,
+            endpoint.sync_fn_name,
+            path,
+        )
+        return None
+
+    return replace(
+        pag_config,
+        total_path=checked('total_path', pag_config.total_path),
+        total_pages_path=checked('total_pages_path', pag_config.total_pages_path),
+    )
+
+
 def _unwrap_applies(
     endpoint: Endpoint,
     unwrap_path: str,
@@ -471,6 +510,10 @@ class EndpointContext:
             )
             if pag_config is None:
                 _warn_if_looks_paginated(endpoint, pagination, resolver)
+            else:
+                pag_config = _drop_absent_count_paths(
+                    endpoint, pag_config, pagination, resolver
+                )
 
         should_unwrap, unwrap_path = False, None
         if config.response_unwrap:
