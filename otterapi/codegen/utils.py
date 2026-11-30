@@ -4,7 +4,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any
 from urllib.parse import urlparse
 
 from upath import UPath
@@ -16,7 +16,7 @@ from otterapi.codegen.ast_utils import (
     prune_unused_imports,
     sort_import_blocks,
 )
-from otterapi.exceptions import CodeGenerationError
+from otterapi.exceptions import CodeGenerationError, SchemaReferenceError
 from otterapi.openapi.v3_2 import OpenAPI, Reference, Schema
 
 __all__ = ('is_url', 'sanitize_identifier', 'to_snake_case')
@@ -418,27 +418,26 @@ def write_mod(
 class OpenAPIProcessor:
     openapi: OpenAPI | None = None
 
+    def _schema_resolver(self) -> Any:
+        from otterapi.codegen.schema import SchemaResolver
+
+        if self.openapi is None:
+            raise SchemaReferenceError('#', 'OpenAPI document is not loaded')
+        cached = getattr(self, '_cached_resolver', None)
+        if cached is not None and cached.openapi is self.openapi:
+            return cached
+        resolver = SchemaResolver(self.openapi)
+        self._cached_resolver = resolver
+        return resolver
+
     def _resolve_reference(
         self, reference: Reference | Schema
     ) -> tuple[Schema, str | None]:
-        if isinstance(reference, Reference):
-            if not reference.ref.startswith('#/components/schemas/'):
-                raise ValueError(f'Unsupported reference format: {reference.ref}')
-
-            schema_name = reference.ref.split('/')[-1]
-            components = self.openapi.components if self.openapi else None
-            schemas = components.schemas if components else None
-
-            if schemas is None or schema_name not in schemas:
-                raise ValueError(
-                    f"Referenced schema '{schema_name}' not found in components.schemas"
-                )
-
-            # components.schemas is dict[str, Schema | Reference]; a chained
-            # $ref is out of scope for this resolver, which resolves one hop.
-            return cast('Schema', schemas[schema_name]), sanitize_identifier(
-                schema_name
+        if isinstance(reference, Schema):
+            name = (
+                reference.title
+                if hasattr(reference, 'title') and reference.title
+                else None
             )
-        return reference, sanitize_identifier(reference.title) if hasattr(
-            reference, 'title'
-        ) and reference.title else None
+            return reference, sanitize_identifier(name) if name else None
+        return self._schema_resolver().resolve_reference(reference)
