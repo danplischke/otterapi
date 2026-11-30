@@ -372,7 +372,7 @@ class Codegen(OpenAPIProcessor):
             )
         if (
             self._cached_adapter is None
-            or self._cached_adapter._doc is not self.openapi
+            or self._cached_adapter.document is not self.openapi
         ):
             self._cached_adapter = OpenAPIAdapter(self.openapi)
         return self._cached_adapter
@@ -1845,9 +1845,10 @@ class Codegen(OpenAPIProcessor):
             client_class_name: Name of the client class (e.g., 'SwaggerPetstoreOpenAPI30Client').
 
         Returns:
-            A tuple of (relative file paths, emitted modules). The emitted
-            modules carry each module's path + function names, used to route
-            client-style methods to their function's module.
+            A tuple of (relative file paths, emitted modules, emitted sinks).
+            The emitted modules carry each module's path + function names, used
+            to route client-style methods to their function's module, and the
+            sinks carry the emitted function defs for ``_clients.py``.
         """
         from otterapi.codegen.splitting import (
             ModuleTreeBuilder,
