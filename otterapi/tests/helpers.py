@@ -71,9 +71,5 @@ def generate_golden(fixture: str, output: Path, **overrides: Any) -> Path:
         if config_path.is_file()
         else {}
     )
-    return generate(
-        spec_dir / 'spec.yaml',
-        output,
-        base_url='https://example.test',
-        **{**base, **overrides},
-    )
+    config = {'base_url': 'https://example.test', **base, **overrides}
+    return generate(spec_dir / 'spec.yaml', output, **config)

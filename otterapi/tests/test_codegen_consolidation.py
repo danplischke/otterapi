@@ -17,10 +17,9 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from otterapi.tests.helpers import generate
+from otterapi.tests.helpers import GOLDEN, generate
 
-FIXTURES_ROOT = Path(__file__).parent / 'fixtures' / 'golden'
-PAGINATED_SPEC = FIXTURES_ROOT / 'paginated' / 'spec.yaml'
+PAGINATED_SPEC = GOLDEN / 'paginated' / 'spec.yaml'
 
 
 def _generate(output_dir: Path, **overrides) -> None:

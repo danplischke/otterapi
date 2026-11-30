@@ -20,9 +20,9 @@ from pathlib import Path
 import httpx2
 import pytest
 
-from otterapi.tests.helpers import generate_package
+from otterapi.tests.helpers import GOLDEN, generate_package
 
-SPEC = Path(__file__).parent / 'fixtures' / 'golden' / 'discriminator' / 'spec.yaml'
+SPEC = GOLDEN / 'discriminator' / 'spec.yaml'
 ROWS = [{'kind': 'dog', 'bark': 'woof'}, {'kind': 'cat', 'meow': 'mew'}]
 EXPORT = {'enabled': True, 'formats': ['csv', 'jsonl', 'parquet']}
 

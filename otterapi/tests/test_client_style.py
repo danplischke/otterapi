@@ -19,9 +19,8 @@ from pydantic import ValidationError
 
 from otterapi.codegen.codegen import Codegen
 from otterapi.config import DocumentConfig
-from otterapi.tests.helpers import generate, import_fresh
+from otterapi.tests.helpers import GOLDEN, generate, import_fresh
 
-GOLDEN = Path(__file__).parent / 'fixtures' / 'golden'
 SPEC = GOLDEN / 'constraints' / 'spec.yaml'
 TAGGED_SPEC = GOLDEN / 'tagged' / 'spec.yaml'
 NESTED_SPEC = GOLDEN / 'nested' / 'spec.yaml'
