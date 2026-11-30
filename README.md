@@ -106,6 +106,19 @@ output = "./client"
 }
 ```
 
+A TOML file passed with `-c` (e.g. one written by `otter init otter.toml`) uses
+the same `[tool.otterapi]` layout as `pyproject.toml`; `otter.toml` itself is not
+picked up automatically.
+
+Unknown keys are rejected rather than ignored, so a typo fails loudly:
+
+```text
+Invalid OtterAPI configuration in otter.yml (1 error):
+  - documents.0.modle_file: Extra inputs are not permitted [type=extra_forbidden]
+```
+
+`lenient` relaxes validation of the OpenAPI document, not of this file.
+
 ### Top-Level Options
 
 These sit at the root of your config file, outside of `documents:`.
@@ -291,7 +304,17 @@ documents:
     base_url: ${BASE_URL:-https://api.example.com}
 ```
 
-You can also configure a single document entirely via environment variables (no config file needed):
+The top-level options can be overridden with `OTTER_<OPTION>` variables —
+`OTTER_GENERATE_ENDPOINTS`, `OTTER_FORMAT_OUTPUT`, `OTTER_VALIDATE_OUTPUT`,
+`OTTER_CREATE_PY_TYPED` and `OTTER_LENIENT` (`true`/`false`, `1`/`0`,
+`yes`/`no`). They take precedence over the values in a loaded config file,
+including `[tool.otterapi]`, and fill in options not passed explicitly to
+`CodegenConfig(...)`; per-document options are not overridden this way.
+Errors caused by such a variable name it, e.g.
+`lenient (from OTTER_LENIENT): Input should be a valid boolean`.
+
+You can also configure a single document entirely via environment variables
+(used only when no config file is found):
 
 | Variable | Description |
 |----------|-------------|
@@ -329,6 +352,10 @@ type-discriminated security-scheme objects (`apiKey`, `http`, `oauth2`,
 `openIdConnect`), which still reject unknown keys so their variant stays
 unambiguous.
 
+In OpenAPI 3.0 documents, keys next to a `$ref` (`description`, `nullable`,
+`x-*`, ...) are ignored in both modes, as the 3.0 specification requires: the
+reference always resolves to its component.
+
 ---
 
 ## 📦 Module Splitting
@@ -358,6 +385,11 @@ module_split:
 ```
 
 Endpoints tagged `["Users"]` go to `users.py`, `["Orders"]` to `orders.py`, etc.
+Tag and path names become snake_case module names (`UserProfiles` →
+`user_profiles.py`, `admin.users` → `admin_users.py`). A name that would
+overwrite one of the package's own files gets a trailing underscore (a `Models`
+tag → `models_.py`, `Client` → `client_.py`); a `module_map` key or
+`fallback_module` with such a name is rejected.
 
 #### `path` — Split by URL Path
 
@@ -1162,6 +1194,21 @@ user = create_user(body=new_user)
 print(user.id, user.email)
 ```
 
+### Parameters
+
+Path, query, header and cookie parameters become function arguments and are
+serialized according to their OpenAPI `style` / `explode`:
+
+- **Path** values are percent-encoded so they stay inside their segment; `.` and
+  `..` are rejected because they would retarget the request.
+- **Cookie** parameters are sent in the `Cookie` header, after any cookies from
+  the HTTP client's cookie jar or an explicit `Cookie` header. Bytes outside the
+  RFC 6265 cookie-value set (space, `"`, `,`, `;`, `\`, non-ASCII) are
+  percent-encoded — array and object items stay separated by literal commas —
+  and control characters raise `ValueError`.
+- **`content`-based** parameters are typed from their media-type schema, and
+  JSON media types (`application/json`, `*+json`) are sent as JSON text.
+
 ---
 
 ### Raw Responses
@@ -1438,7 +1485,8 @@ inherits the document setting.
 ## 🔧 CLI Reference
 
 ```bash
-# Generate from default config (otter.yml, otter.yaml, or pyproject.toml)
+# Generate from default config (otter.yaml, otter.yml, otter.json, or
+# [tool.otterapi] in pyproject.toml)
 otter generate
 
 # Generate from specific config file
@@ -1456,11 +1504,15 @@ otter generate -s ./api.yaml -o ./client -b https://api.example.com
 # Tolerate malformed specs (drop unknown/invalid fields with a warning)
 otter generate --lenient
 
-# Initialize a new config file
+# Initialize a config file (otter.yml; .yaml/.json/.toml also supported)
 otter init
+otter init otter.toml   # then: otter generate -c otter.toml
 
-# Validate configuration
-otter validate
+# Validate an OpenAPI spec without generating code
+otter validate ./api.yaml
+
+# Print the installed version
+otter --version
 ```
 
 Generation is all-or-nothing: if a run fails partway through, the output
@@ -1485,6 +1537,12 @@ config = DocumentConfig(
 )
 Codegen(config).generate()
 ```
+
+Generation failures raise subclasses of `otterapi.OtterAPIError`:
+`ConfigurationError` (with `ConfigValidationError` for invalid config files),
+`SchemaError` for the OpenAPI document (`SchemaLoadError`,
+`SchemaValidationError` and `SchemaReferenceError` narrow it down),
+`UnsupportedFeatureError`, and `OutputError`.
 
 ---
 
