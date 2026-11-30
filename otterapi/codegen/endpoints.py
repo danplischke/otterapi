@@ -17,12 +17,12 @@ from __future__ import annotations
 import ast
 import copy
 import re
-import textwrap
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Literal, Self, TypedDict
 
+from otterapi.codegen._body_builder import BodyStatementBuilder, clean_docstring
 from otterapi.codegen.ast_utils import (
     HTTP_MODULE,
     ImportDict,
@@ -221,21 +221,6 @@ def _flattened_values(fields: list, merge_fields: ast.expr | None) -> ast.expr:
     if merge_fields is None:
         return values
     return _call(func=_name('merge_body_fields'), args=[values, merge_fields])
-
-
-def clean_docstring(docstring: str) -> str:
-    """Clean and normalize a docstring by removing excess indentation.
-
-    Adds leading and trailing newlines to create blank lines before and
-    after the docstring content when rendered.
-
-    Args:
-        docstring: The raw docstring to clean.
-
-    Returns:
-        A cleaned docstring with normalized indentation and surrounding newlines.
-    """
-    return '\n' + textwrap.dedent(f'\n{docstring}\n').strip() + '\n'
 
 
 # =============================================================================
@@ -1118,8 +1103,6 @@ class EndpointFunctionFactory:
             [json path]     response = [await] c._request(...)
                             [return / unwrap] [await] c._parse_response(...)
         """
-        from otterapi.codegen._body_builder import BodyStatementBuilder
-
         builder = BodyStatementBuilder()
         if self.config.docs:
             builder.add_docstring(self.config.docs)
@@ -1354,8 +1337,6 @@ class EndpointFunctionFactory:
 
         This combines pagination (to fetch all items) with DataFrame conversion.
         """
-        from otterapi.codegen._body_builder import BodyStatementBuilder
-
         library = self.config.dataframe_library
         return_type_str = (
             _PANDAS_DATAFRAME_ANNOTATION
@@ -1392,8 +1373,6 @@ class EndpointFunctionFactory:
 
         Composed via :class:`BodyStatementBuilder`.
         """
-        from otterapi.codegen._body_builder import BodyStatementBuilder
-
         library = self.config.dataframe_library
         return_type_str = (
             _PANDAS_DATAFRAME_ANNOTATION
@@ -1433,8 +1412,6 @@ class EndpointFunctionFactory:
         :class:`BodyStatementBuilder`; the ``paginate_{offset,cursor,page}``
         call is built by the shared :meth:`_build_pagination_call` helper.
         """
-        from otterapi.codegen._body_builder import BodyStatementBuilder
-
         builder = BodyStatementBuilder()
         if self.config.docs:
             builder.add_docstring(self.config.docs)
@@ -1459,8 +1436,6 @@ class EndpointFunctionFactory:
         iterable and must NOT be awaited — it is consumed with
         ``async for``/``yield from`` instead.
         """
-        from otterapi.codegen._body_builder import BodyStatementBuilder
-
         builder = BodyStatementBuilder()
         if self.config.docs:
             builder.add_docstring(self.config.docs)
@@ -1488,8 +1463,6 @@ class EndpointFunctionFactory:
 
     def _build_page_body(self) -> list[ast.stmt]:
         """Body of a ``_page`` (one page) or ``_pages`` (page iterator) function."""
-        from otterapi.codegen._body_builder import BodyStatementBuilder
-
         builder = BodyStatementBuilder()
         if self.config.docs:
             builder.add_docstring(self.config.docs)

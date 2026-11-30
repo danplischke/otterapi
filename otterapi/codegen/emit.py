@@ -628,7 +628,7 @@ def _paginated(
     assert ctx.pag_config is not None
     return {
         'response_type': ctx.endpoint.response_type,
-        'pagination_style': PaginationStyle(ctx.pag_config.style),
+        'pagination_style': ctx.pag_config.style,
         'pagination_config': ctx.pag_config,
         'item_type_ast': item_type_ast,
         'item_type_imports': item_type_imports,

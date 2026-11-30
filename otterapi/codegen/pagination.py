@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING
 
 from upath import UPath
 
+from otterapi.config import PaginationStyle
+
 if TYPE_CHECKING:
     from otterapi.config import PaginationConfig
 
@@ -97,7 +99,7 @@ class PaginationMethodConfig:
         max_page_size: Maximum page size.
     """
 
-    style: str = 'offset'
+    style: PaginationStyle = PaginationStyle.OFFSET
     offset_param: str = 'offset'
     limit_param: str = 'limit'
     cursor_param: str = 'cursor'
@@ -114,6 +116,10 @@ class PaginationMethodConfig:
     limit_location: str = 'query'
     next_cursor_from: str = 'response'
     next_cursor_item_path: str = 'cursor'
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.style, PaginationStyle):
+            self.style = PaginationStyle(self.style)
 
 
 def endpoint_is_paginated(
@@ -165,6 +171,4 @@ def get_pagination_config_for_endpoint(
     if not should_generate or resolved is None:
         return None
 
-    return PaginationMethodConfig(
-        **(resolved.model_dump() | {'style': resolved.style.value})
-    )
+    return PaginationMethodConfig(**resolved.model_dump())
