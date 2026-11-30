@@ -414,6 +414,17 @@ class TestPathParams:
         assert rec.url.raw_path == b'/items/a%2Fb%3Fevil%3D1'
         assert rec.query == ''
 
+    @pytest.mark.parametrize('value', ['.', '..'])
+    def test_dot_segment_path_param_is_rejected(self, tmp_path: Path, value: str):
+        """'.'/'..' stay unencoded and would be resolved as dot-segments."""
+        mod = _generate(tmp_path, self.PATH_SPEC, 'wire_path_dots')
+        rec = Recorder()
+        with pytest.raises(ValueError, match=r"must not be '\.' or '\.\.'"):
+            mod.get_item(value, client=rec.bind(mod.Client()))
+        assert rec.request is None
+        mod.get_item('...', client=rec.bind(mod.Client()))
+        assert rec.url.raw_path == b'/items/...'
+
     def test_ordinary_path_param_is_unchanged(self, tmp_path: Path):
         mod = _generate(tmp_path, self.PATH_SPEC, 'wire_path_plain')
         rec = Recorder()
@@ -826,6 +837,13 @@ class TestCookieAndContentParameters:
         assert rec.request is not None
         assert rec.request.headers.get('cookie') == 'session_id=abc123; theme=dark'
 
+        # Bytes outside the RFC 6265 cookie-octet set are percent-encoded, so a
+        # ';' cannot inject another cookie; token/base64 values stay verbatim.
+        mod.get_profile('aGk=+/', theme='dark; admin=1', client=client)
+        assert rec.request.headers.get('cookie') == (
+            'session_id=aGk=+/; theme=dark%3B%20admin=1'
+        )
+
         # Optional unset cookie is omitted, and existing Cookie header is preserved.
         rec2 = Recorder()
         client_with_cookie = rec2.bind(mod.Client(headers={'Cookie': 'existing=1'}))
@@ -994,7 +1012,8 @@ class TestCookieAndContentParameters:
         assert rec.request is not None
         assert rec.request.url.raw_path == b'/items/%7B%22x%22%3A%205%7D'
         assert rec.request.headers.get('x-tags') == '["a", "b"]'
-        assert rec.request.headers.get('cookie') == 'prefs=["p1"]'
+        # Quotes are not RFC 6265 cookie-octets, so they are percent-encoded.
+        assert rec.request.headers.get('cookie') == 'prefs=[%22p1%22]'
 
     def test_before_request_can_mutate_cookies_and_crlf_is_rejected(
         self, tmp_path: Path

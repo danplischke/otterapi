@@ -46,6 +46,11 @@ __all__ = [
 # as a (retried) transport error, so fail fast with a clear message instead.
 _COOKIE_FORBIDDEN = re.compile(r'[\x00-\x08\x0a-\x1f\x7f]')
 
+# RFC 6265 cookie-octet: printable US-ASCII except space, DQUOTE, comma,
+# semicolon and backslash.
+_COOKIE_OCTETS = frozenset(map(chr, range(0x21, 0x7F))) - frozenset('",;\\')
+_COOKIE_SAFE = ''.join(sorted(_COOKIE_OCTETS))
+
 
 class NotSet(Enum):
     """Type of the :data:`NOTSET` sentinel.
@@ -272,29 +277,42 @@ def serialize_cookies(cookies: Any, styles: Any = None) -> str | None:
         if value is None or value is NOTSET:
             continue
         style, _explode = styles.get(name, ('form', True))
+        # ``items`` are joined with literal commas (the form-style delimiter
+        # for arrays and objects); each item is encoded on its own.
         if style == 'json':
             mapping = _as_mapping(value)
             payload = mapping if mapping is not None else value
-            rendered = json.dumps(payload, default=_json_default)
+            items = [json.dumps(payload, default=_json_default)]
         elif _is_sequence(value):
-            rendered = ','.join(_scalar(v) for v in value if v is not None)
+            items = [_scalar(v) for v in value if v is not None]
         else:
             mapping = _as_mapping(value)
             if mapping is not None:
-                flat: list[str] = []
+                items = []
                 for key, val in mapping.items():
                     if val is not None:
-                        flat.extend((str(key), _scalar(val)))
-                rendered = ','.join(flat)
+                        items.extend((str(key), _scalar(val)))
             else:
-                rendered = _scalar(value)
-        if _COOKIE_FORBIDDEN.search(rendered):
+                items = [_scalar(value)]
+        if any(_COOKIE_FORBIDDEN.search(item) for item in items):
             raise ValueError(
                 f'Cookie parameter {name!r} must not contain CR/LF or other '
                 'control characters'
             )
-        pairs.append(f'{name}={rendered}')
+        pairs.append(f'{name}=' + ','.join(map(_encode_cookie_value, items)))
     return '; '.join(pairs) if pairs else None
+
+
+def _encode_cookie_value(value: str) -> str:
+    """Percent-encode the bytes RFC 6265 does not allow in a cookie value.
+
+    Space, ``"``, ``,``, ``;``, backslash and non-ASCII would otherwise split
+    the value or inject extra cookies (``theme='dark; admin=1'``). Values made
+    only of cookie-octets -- tokens, base64, JWTs -- are sent unchanged.
+    """
+    if _COOKIE_OCTETS.issuperset(value):
+        return value
+    return quote(value, safe=_COOKIE_SAFE)
 
 
 def attach_cookies(request: Any, cookie_header: str | None) -> Any:
@@ -469,7 +487,15 @@ def format_path_param(
             rendered = _quote(_scalar(value))
 
     if style == 'label':
-        return f'.{rendered}'
-    if style == 'matrix':
-        return f';{name}={rendered}' if name else f';{rendered}'
-    return rendered
+        result = f'.{rendered}'
+    elif style == 'matrix':
+        result = f';{name}={rendered}' if name else f';{rendered}'
+    else:
+        result = rendered
+    # quote() leaves '.' alone (it is unreserved), so these would be resolved as
+    # dot-segments and silently retarget the request
+    # (DELETE /users/1/sessions/.. -> DELETE /users/1).
+    if result in ('.', '..'):
+        label = f' {name!r}' if name else ''
+        raise ValueError(f"Path parameter{label} must not be '.' or '..'")
+    return result
