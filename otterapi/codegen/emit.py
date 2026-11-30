@@ -43,7 +43,7 @@ import fnmatch
 import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, Unpack, cast
 
 from otterapi.codegen.ast_utils import (
     MODELS_MODULE,
@@ -58,6 +58,7 @@ from otterapi.codegen.endpoints import (
     DataFrameLibrary,
     EndpointFunctionConfig,
     EndpointFunctionFactory,
+    EndpointVariantFields,
     PaginationStyle,
     build_default_client_code,
     endpoint_supports_with_response,
@@ -590,7 +591,10 @@ class EmitSink:
 
 
 def endpoint_fn(
-    endpoint: Endpoint, fn_name: str, is_async: bool, **config: Any
+    endpoint: Endpoint,
+    fn_name: str,
+    is_async: bool,
+    **config: Unpack[EndpointVariantFields],
 ) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, dict[str, set[str]]]:
     """Build one generated function for ``endpoint``.
 
@@ -611,11 +615,26 @@ def endpoint_fn(
     ).build()
 
 
+class _PaginatedFields(TypedDict):
+    response_type: Type | None
+    pagination_style: PaginationStyle
+    pagination_config: PaginationMethodConfig
+    item_type_ast: ast.expr | None
+    item_type_imports: dict[str, set[str]] | None
+
+
+#: The ``_page`` / ``_pages`` variants and their name suffixes.
+_PAGE_MODES: tuple[tuple[Literal['page', 'pages'], str], ...] = (
+    ('page', '_page'),
+    ('pages', '_pages'),
+)
+
+
 def _paginated(
     ctx: EndpointContext,
     item_type_ast: ast.expr | None,
     item_type_imports: dict[str, set[str]] | None,
-) -> dict[str, Any]:
+) -> _PaginatedFields:
     """The ``EndpointFunctionConfig`` fields shared by every paginated variant."""
     assert ctx.pag_config is not None
     return {
@@ -720,7 +739,7 @@ class CoreEndpointFeature(EndpointFeature):
         pagination = ctx.config.pagination
         if pagination is None or not pagination.page_variants:
             return
-        for page_mode, suffix in (('page', '_page'), ('pages', '_pages')):
+        for page_mode, suffix in _PAGE_MODES:
             for is_async, base_fn_name in ctx.name_pairs:
                 page_fn_name = f'{base_fn_name}{suffix}'
                 fn, imports = endpoint_fn(

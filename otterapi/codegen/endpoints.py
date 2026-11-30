@@ -23,9 +23,10 @@ import ast
 import copy
 import re
 import textwrap
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Literal, Self, cast
+from typing import TYPE_CHECKING, Literal, Self, TypedDict, cast
 
 from otterapi.codegen.ast_utils import (
     HTTP_MODULE,
@@ -858,6 +859,31 @@ class EndpointFunctionConfig:
     # The ``_with_response`` variant: return a RawResponse wrapping the HTTP
     # response, with ``parse()`` yielding what the plain function returns.
     with_response: bool = False
+
+
+class EndpointVariantFields(TypedDict, total=False):
+    """The ``EndpointFunctionConfig`` fields that differ between variants.
+
+    Everything except what the endpoint itself fixes (name, method, path,
+    parameters, body, docs) and ``is_async``.
+    """
+
+    response_type: Type | None
+    response_infos: list[ResponseInfo] | None
+    dataframe_library: DataFrameLibrary | None
+    dataframe_path: str | None
+    pagination_style: PaginationStyle | None
+    pagination_config: PaginationMethodConfig | None
+    is_iterator: bool
+    page_mode: Literal['page', 'pages'] | None
+    is_paginated_dataframe: bool
+    item_type_ast: ast.expr | None
+    item_type_imports: dict[str, set[str]] | None
+    unwrap_data_path: str | None
+    unwrap_type_ast: ast.expr | None
+    unwrap_type_imports: dict[str, set[str]] | None
+    response_type_imports: dict[str, set[str]] | None
+    with_response: bool
 
 
 # =============================================================================
