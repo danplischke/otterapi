@@ -929,28 +929,28 @@ class ExportFeature(EndpointFeature):
         else:
             self.emit_standalone(ctx, sink)
 
-    def emit_paginated(self, ctx: EndpointContext, sink: EmitSink) -> bool:
+    def emit_paginated(self, ctx: EndpointContext, sink: EmitSink) -> None:
         """Emit sync+async export wrappers around the paginated ``_iter`` fns."""
         cfg = ctx.config
         if not cfg.export_enabled:
-            return False
+            return
         assert cfg.export is not None and ctx.pag_config is not None
 
         item_type_ast, item_type_imports = ctx.resolver.item_type_ast(
             ctx.endpoint, ctx.pag_config.data_path
         )
         if item_type_ast is None:
-            return False
+            return
         export_model = ctx.resolver.export_model_ast(item_type_ast)
         if export_model is None:
-            return False
+            return
 
         should_generate, formats, _path = cfg.export.should_generate_for_endpoint(
             endpoint_name=ctx.endpoint.config_name,
             returns_list=True,
         )
         if not should_generate:
-            return False
+            return
 
         ep = ctx.endpoint
         default_format = formats[0] if formats else 'csv'
@@ -972,13 +972,12 @@ class ExportFeature(EndpointFeature):
                 pagination_config=pag_dict,
             )
             sink.add(fn, fn_name, imports)
-        return True
 
-    def emit_standalone(self, ctx: EndpointContext, sink: EmitSink) -> bool:
+    def emit_standalone(self, ctx: EndpointContext, sink: EmitSink) -> None:
         """Emit sync+async export wrappers for a non-paginated list endpoint."""
         cfg = ctx.config
         if not cfg.export_enabled:
-            return False
+            return
         assert cfg.export is not None
 
         # When response unwrapping is active the list lives behind the data path
@@ -989,17 +988,17 @@ class ExportFeature(EndpointFeature):
             ctx.endpoint, data_path
         )
         if item_type_ast is None:
-            return False
+            return
         export_model = ctx.resolver.export_model_ast(item_type_ast)
         if export_model is None:
-            return False
+            return
 
         should_generate, formats, _path = cfg.export.should_generate_for_endpoint(
             endpoint_name=ctx.endpoint.config_name,
             returns_list=True,
         )
         if not should_generate:
-            return False
+            return
 
         # The wrapper calls the base function and pipes its result into
         # ``export``. When that result can be None (an unwrapped list field
@@ -1025,7 +1024,6 @@ class ExportFeature(EndpointFeature):
                 target_returns_optional=target_returns_optional,
             )
             sink.add(fn, fn_name, imports)
-        return True
 
     @staticmethod
     def _base_return_is_optional(ctx: EndpointContext, data_path: str | None) -> bool:
