@@ -207,7 +207,7 @@ def serialize_query_params(
     return pairs or None
 
 
-def serialize_headers(headers: Any) -> dict[str, str]:
+def serialize_headers(headers: Any, styles: Any = None) -> dict[str, str]:
     """Drop unset headers and render the rest as wire strings.
 
     httpx2 requires ``str``/``bytes`` header values, so an unset optional header
@@ -216,25 +216,41 @@ def serialize_headers(headers: Any) -> dict[str, str]:
     Args:
         headers: Raw header mapping, or None.  Typed loosely for the same
             reason as :func:`serialize_query_params`.
+        styles: Optional ``{name: (style, explode)}`` overrides.
     """
     if not headers:
         return {}
+    styles = styles or {}
     rendered: dict[str, str] = {}
     for name, value in headers.items():
         if value is None or value is NOTSET:
             continue
-        if _is_sequence(value):
+        style, explode = styles.get(name, ('simple', False))
+        if style == 'json':
+            mapping = _as_mapping(value)
+            payload = mapping if mapping is not None else value
+            rendered[name] = json.dumps(payload, default=_json_default)
+        elif _is_sequence(value):
             rendered[name] = ','.join(_scalar(v) for v in value if v is not None)
         else:
             mapping = _as_mapping(value)
             if mapping is not None:
-                rendered[name] = json.dumps(mapping, default=_json_default)
+                items = [(str(k), v) for k, v in mapping.items() if v is not None]
+                if explode:
+                    rendered[name] = ','.join(f'{k}={_scalar(v)}' for k, v in items)
+                else:
+                    flat: list[str] = []
+                    for key, val in items:
+                        flat.extend((key, _scalar(val)))
+                    rendered[name] = ','.join(flat)
             else:
                 rendered[name] = _scalar(value)
     return rendered
 
 
-def serialize_cookies(cookies: Any, headers: dict[str, str]) -> dict[str, str]:
+def serialize_cookies(
+    cookies: Any, headers: dict[str, str], styles: Any = None
+) -> dict[str, str]:
     """Merge cookie parameters into ``headers['Cookie']``.
 
     httpx2 deprecates per-request ``cookies=`` kwargs, and an explicit
@@ -245,19 +261,31 @@ def serialize_cookies(cookies: Any, headers: dict[str, str]) -> dict[str, str]:
     """
     if not cookies:
         return headers
+    styles = styles or {}
     pairs: list[str] = []
     for name, value in cookies.items():
         if value is None or value is NOTSET:
             continue
-        mapping = _as_mapping(value)
-        if mapping is not None:
-            pairs.append(f'{name}={json.dumps(mapping, default=_json_default)}')
+        style, _explode = styles.get(name, ('form', True))
+        if style == 'json':
+            mapping = _as_mapping(value)
+            payload = mapping if mapping is not None else value
+            rendered = json.dumps(payload, default=_json_default)
         elif _is_sequence(value):
-            pairs.append(
-                f'{name}={",".join(_scalar(v) for v in value if v is not None)}'
-            )
+            rendered = ','.join(_scalar(v) for v in value if v is not None)
         else:
-            pairs.append(f'{name}={_scalar(value)}')
+            mapping = _as_mapping(value)
+            if mapping is not None:
+                flat: list[str] = []
+                for key, val in mapping.items():
+                    if val is not None:
+                        flat.extend((str(key), _scalar(val)))
+                rendered = ','.join(flat)
+            else:
+                rendered = _scalar(value)
+        if '\r' in rendered or '\n' in rendered:
+            raise ValueError(f'Cookie parameter {name!r} must not contain CR/LF')
+        pairs.append(f'{name}={rendered}')
     if not pairs:
         return headers
     cookie_key = next((k for k in headers if k.lower() == 'cookie'), 'Cookie')

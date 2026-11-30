@@ -632,13 +632,15 @@ class ParameterASTBuilder:
 
     @staticmethod
     def build_param_styles(parameters: list[Parameter]) -> ast.Dict | None:
-        """Build the ``param_styles`` mapping for non-default query parameters.
+        """Build the ``param_styles`` mapping for non-default parameters.
 
-        Returns ``None`` when every query parameter uses the OpenAPI default
-        (``form``/``explode=true``), so the common case emits no extra keyword.
+        Returns ``None`` when every query, header, and cookie parameter uses
+        its OpenAPI default style, so the common case emits no extra keyword.
         """
         deviating = [
-            p for p in parameters if p.location == 'query' and not p.uses_default_style
+            p
+            for p in parameters
+            if p.location in ('query', 'header', 'cookie') and not p.uses_default_style
         ]
         if not deviating:
             return None

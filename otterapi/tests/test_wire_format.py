@@ -894,3 +894,109 @@ class TestCookieAndContentParameters:
         assert rec.request is not None
         assert rec.request.url.params['filter'] == '{"color": "red", "min_size": 3}'
         assert rec.request.headers.get('x-meta') == '{"color": "red", "min_size": 3}'
+
+    def test_content_based_path_cookie_and_array_header_json_params(
+        self, tmp_path: Path
+    ):
+        spec = {
+            'openapi': '3.1.0',
+            'info': {'title': 'ContentAll', 'version': '1.0'},
+            'servers': [{'url': 'https://api.example.com'}],
+            'paths': {
+                '/items/{coord}': {
+                    'get': {
+                        'operationId': 'getByCoord',
+                        'parameters': [
+                            {
+                                'name': 'coord',
+                                'in': 'path',
+                                'required': True,
+                                'content': {
+                                    'application/json': {
+                                        'schema': {
+                                            'type': 'object',
+                                            'properties': {'x': {'type': 'integer'}},
+                                        }
+                                    }
+                                },
+                            },
+                            {
+                                'name': 'X-Tags',
+                                'in': 'header',
+                                'required': False,
+                                'content': {
+                                    'application/json': {
+                                        'schema': {
+                                            'type': 'array',
+                                            'items': {'type': 'string'},
+                                        }
+                                    }
+                                },
+                            },
+                            {
+                                'name': 'prefs',
+                                'in': 'cookie',
+                                'required': False,
+                                'content': {
+                                    'application/json': {
+                                        'schema': {
+                                            'type': 'array',
+                                            'items': {'type': 'string'},
+                                        }
+                                    }
+                                },
+                            },
+                        ],
+                        'responses': {'200': {'description': 'ok'}},
+                    }
+                }
+            },
+        }
+        mod = _generate(tmp_path, spec, 'wire_content_all')
+        rec = Recorder()
+        client = rec.bind(mod.Client())
+        mod.get_by_coord({'x': 5}, X_Tags=['a', 'b'], prefs=['p1'], client=client)
+        assert rec.request is not None
+        assert rec.request.url.raw_path == b'/items/%7B%22x%22%3A%205%7D'
+        assert rec.request.headers.get('x-tags') == '["a", "b"]'
+        assert rec.request.headers.get('cookie') == 'prefs=["p1"]'
+
+    def test_before_request_can_mutate_cookies_and_crlf_is_rejected(
+        self, tmp_path: Path
+    ):
+        spec = {
+            'openapi': '3.1.0',
+            'info': {'title': 'CookieHook', 'version': '1.0'},
+            'servers': [{'url': 'https://api.example.com'}],
+            'paths': {
+                '/me': {
+                    'get': {
+                        'operationId': 'getMe',
+                        'parameters': [
+                            {
+                                'name': 'sid',
+                                'in': 'cookie',
+                                'required': True,
+                                'schema': {'type': 'string'},
+                            }
+                        ],
+                        'responses': {'200': {'description': 'ok'}},
+                    }
+                }
+            },
+        }
+        mod = _generate(tmp_path, spec, 'wire_cookie_hook')
+
+        class HookClient(mod.Client):
+            def _before_request(self, request: dict) -> dict:
+                request['cookies'] = {**(request.get('cookies') or {}), 'extra': 'yes'}
+                return request
+
+        rec = Recorder()
+        client = rec.bind(HookClient())
+        mod.get_me('tok', client=client)
+        assert rec.request is not None
+        assert rec.request.headers.get('cookie') == 'sid=tok; extra=yes'
+
+        with pytest.raises(ValueError, match='CR/LF'):
+            mod.get_me('bad\r\nX-Injected: 1', client=client)

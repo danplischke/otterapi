@@ -732,9 +732,7 @@ class Codegen(OpenAPIProcessor):
             if media.schema_ is not None:
                 assert self.typegen is not None
                 param_type = self.typegen.schema_to_type(media.schema_)
-            if base_media_type(content_type) == MediaType.JSON or base_media_type(
-                content_type
-            ).endswith('+json'):
+            if is_json_media_type(content_type):
                 style, explode = 'json', False
 
         return Parameter(

@@ -1575,8 +1575,15 @@ def _build_wire_format_stmts() -> list[ast.stmt]:
             _call(
                 _name('serialize_cookies'),
                 args=[
-                    _name('cookies'),
-                    _call(_name('serialize_headers'), args=[_request_get('headers')]),
+                    _call(
+                        _attr('request', 'pop'),
+                        args=[ast.Constant(value='cookies'), ast.Constant(value=None)],
+                    ),
+                    _call(
+                        _name('serialize_headers'),
+                        args=[_request_get('headers'), _name('param_styles')],
+                    ),
+                    _name('param_styles'),
                 ],
             ),
         ),
@@ -1589,7 +1596,8 @@ def _build_request_dict(
     """Build the mutable request-kwargs dict passed through ``_before_request``.
 
     Keys match ``httpx2.Client.request`` parameters so the dict can be splatted
-    with ``**request`` into the send call.
+    with ``**request`` into the send call.  ``cookies`` is popped and merged
+    into ``headers['Cookie']`` by ``_build_wire_format_stmts`` after hooks run.
     """
     return ast.Dict(
         keys=[
@@ -1597,6 +1605,7 @@ def _build_request_dict(
             ast.Constant(value='url'),
             ast.Constant(value='params'),
             ast.Constant(value='headers'),
+            ast.Constant(value='cookies'),
             ast.Constant(value='json'),
             ast.Constant(value='data'),
             ast.Constant(value='files'),
@@ -1608,6 +1617,7 @@ def _build_request_dict(
             url_expr,
             _name('params'),
             merged_headers,
+            _name('cookies'),
             _name('json'),
             _name('data'),
             _name('files'),
