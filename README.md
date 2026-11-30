@@ -692,6 +692,15 @@ The async variants (`async_list_users_page`, `async_list_users_pages`) return
 `Query.page()` and `Query.pages()` do the same. Turn the variants off with
 `pagination.page_variants: false`.
 
+A page holds on to the client it was fetched with, so `get_next_page()` can be
+called later. Long-lived pages therefore keep that client open; to checkpoint
+across runs, store `next_cursor` / `next_offset` / `next_page` instead of the
+page.
+
+A document-wide `default_total_path` is only read from responses that have the
+field; an endpoint's own `total_path` / `total_pages_path` must exist on its
+response, or generation fails.
+
 ---
 
 ## 📊 DataFrame Conversion

@@ -42,7 +42,7 @@ import ast
 import fnmatch
 import logging
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from otterapi.codegen.ast_utils import (
@@ -411,6 +411,45 @@ def _warn_if_looks_paginated(
     )
 
 
+def _drop_absent_count_paths(
+    endpoint: Endpoint,
+    pag_config: PaginationMethodConfig,
+    pagination: PaginationConfig,
+    resolver: TypeResolver,
+) -> PaginationMethodConfig:
+    """Clear ``total_path`` / ``total_pages_path`` the response doesn't have.
+
+    A document-wide ``default_total_path`` reaches every paginated endpoint, so
+    one the response lacks is skipped; a missing per-endpoint path is an error.
+    Unresolvable types keep the path.
+    """
+    endpoint_config = pagination.endpoints.get(endpoint.config_name)
+
+    def checked(key: str, path: str | None) -> str | None:
+        if not path or resolver.field_path_status(endpoint, path) != 'absent':
+            return path
+        if endpoint_config is not None and getattr(endpoint_config, key):
+            raise ConfigurationError(
+                f'pagination.endpoints.{endpoint.config_name}.{key} {path!r} does '
+                f'not exist on the response of {endpoint.method.upper()} '
+                f'{endpoint.path}',
+                field=f'pagination.endpoints.{endpoint.config_name}.{key}',
+            )
+        logger.debug(
+            'Not reading a %s from %s: its response has no %r field',
+            key,
+            endpoint.sync_fn_name,
+            path,
+        )
+        return None
+
+    return replace(
+        pag_config,
+        total_path=checked('total_path', pag_config.total_path),
+        total_pages_path=checked('total_pages_path', pag_config.total_pages_path),
+    )
+
+
 def _unwrap_applies(
     endpoint: Endpoint,
     unwrap_path: str,
@@ -469,6 +508,10 @@ class EndpointContext:
             )
             if pag_config is None:
                 _warn_if_looks_paginated(endpoint, pagination, resolver)
+            else:
+                pag_config = _drop_absent_count_paths(
+                    endpoint, pag_config, pagination, resolver
+                )
 
         should_unwrap, unwrap_path = False, None
         if config.response_unwrap:
@@ -849,28 +892,28 @@ class ExportFeature(EndpointFeature):
         else:
             self.emit_standalone(ctx, sink)
 
-    def emit_paginated(self, ctx: EndpointContext, sink: EmitSink) -> bool:
+    def emit_paginated(self, ctx: EndpointContext, sink: EmitSink) -> None:
         """Emit sync+async export wrappers around the paginated ``_iter`` fns."""
         cfg = ctx.config
         if not cfg.export_enabled:
-            return False
+            return
         assert cfg.export is not None and ctx.pag_config is not None
 
         item_type_ast, item_type_imports = ctx.resolver.item_type_ast(
             ctx.endpoint, ctx.pag_config.data_path
         )
         if item_type_ast is None:
-            return False
+            return
         export_model = ctx.resolver.export_model_ast(item_type_ast)
         if export_model is None:
-            return False
+            return
 
         should_generate, formats, _path = cfg.export.should_generate_for_endpoint(
             endpoint_name=ctx.endpoint.config_name,
             returns_list=True,
         )
         if not should_generate:
-            return False
+            return
 
         ep = ctx.endpoint
         default_format = formats[0] if formats else 'csv'
@@ -891,13 +934,12 @@ class ExportFeature(EndpointFeature):
                 pagination_config=ctx.pag_config,
             )
             sink.add(fn, fn_name, imports)
-        return True
 
-    def emit_standalone(self, ctx: EndpointContext, sink: EmitSink) -> bool:
+    def emit_standalone(self, ctx: EndpointContext, sink: EmitSink) -> None:
         """Emit sync+async export wrappers for a non-paginated list endpoint."""
         cfg = ctx.config
         if not cfg.export_enabled:
-            return False
+            return
         assert cfg.export is not None
 
         # When response unwrapping is active the list lives behind the data path
@@ -908,17 +950,17 @@ class ExportFeature(EndpointFeature):
             ctx.endpoint, data_path
         )
         if item_type_ast is None:
-            return False
+            return
         export_model = ctx.resolver.export_model_ast(item_type_ast)
         if export_model is None:
-            return False
+            return
 
         should_generate, formats, _path = cfg.export.should_generate_for_endpoint(
             endpoint_name=ctx.endpoint.config_name,
             returns_list=True,
         )
         if not should_generate:
-            return False
+            return
 
         # The wrapper calls the base function and pipes its result into
         # ``export``. When that result can be None (an unwrapped list field
@@ -944,7 +986,6 @@ class ExportFeature(EndpointFeature):
                 target_returns_optional=target_returns_optional,
             )
             sink.add(fn, fn_name, imports)
-        return True
 
     @staticmethod
     def _base_return_is_optional(ctx: EndpointContext, data_path: str | None) -> bool:

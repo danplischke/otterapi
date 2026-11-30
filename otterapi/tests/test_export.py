@@ -19,6 +19,7 @@ import pytest
 from pydantic import BaseModel
 
 from otterapi.codegen.export import generate_export_module
+from otterapi.codegen.pagination import PaginationMethodConfig
 from otterapi.config import (
     DocumentConfig,
     EndpointExportConfig,
@@ -1440,7 +1441,6 @@ class TestPaginationOwnedParamNames:
 
     def test_offset_style(self):
         from otterapi.codegen.endpoints import pagination_owned_param_names
-        from otterapi.codegen.pagination import PaginationMethodConfig
 
         assert pagination_owned_param_names(
             'offset', PaginationMethodConfig(offset_param='skip', limit_param='take')
@@ -1448,7 +1448,6 @@ class TestPaginationOwnedParamNames:
 
     def test_page_style_uses_per_page_not_limit(self):
         from otterapi.codegen.endpoints import pagination_owned_param_names
-        from otterapi.codegen.pagination import PaginationMethodConfig
 
         assert pagination_owned_param_names(
             'page', PaginationMethodConfig(page_param='page', per_page_param='per_page')
@@ -1456,7 +1455,6 @@ class TestPaginationOwnedParamNames:
 
     def test_cursor_style(self):
         from otterapi.codegen.endpoints import pagination_owned_param_names
-        from otterapi.codegen.pagination import PaginationMethodConfig
 
         assert pagination_owned_param_names(
             'cursor', PaginationMethodConfig(cursor_param='after', limit_param='first')
@@ -1464,7 +1462,6 @@ class TestPaginationOwnedParamNames:
 
     def test_falls_back_to_conventional_names(self):
         from otterapi.codegen.endpoints import pagination_owned_param_names
-        from otterapi.codegen.pagination import PaginationMethodConfig
 
         assert pagination_owned_param_names('offset', PaginationMethodConfig()) == {
             'offset',
@@ -1473,7 +1470,6 @@ class TestPaginationOwnedParamNames:
 
     def test_no_style_owns_nothing(self):
         from otterapi.codegen.endpoints import pagination_owned_param_names
-        from otterapi.codegen.pagination import PaginationMethodConfig
 
         assert (
             pagination_owned_param_names(
@@ -1484,7 +1480,6 @@ class TestPaginationOwnedParamNames:
 
     def test_accepts_the_config_enum(self):
         from otterapi.codegen.endpoints import pagination_owned_param_names
-        from otterapi.codegen.pagination import PaginationMethodConfig
         from otterapi.config import PaginationStyle
 
         assert pagination_owned_param_names(
