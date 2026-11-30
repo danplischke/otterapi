@@ -26,7 +26,7 @@ import textwrap
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Literal, Self, cast
+from typing import TYPE_CHECKING, Literal, Self, TypedDict, cast
 
 from otterapi.codegen.ast_utils import (
     HTTP_MODULE,
@@ -43,8 +43,9 @@ from otterapi.codegen.ast_utils import (
     _union_expr,
     annotation_includes_none,
 )
+from otterapi.codegen.pagination import PaginationMethodConfig
+from otterapi.config import PaginationStyle
 from otterapi.exceptions import ConfigurationError
-from otterapi.openapi.constants import MediaType
 
 if TYPE_CHECKING:
     from otterapi.codegen.types import Parameter, RequestBodyInfo, ResponseInfo, Type
@@ -58,7 +59,6 @@ _COLLECTIONS_ABC_MODULE = 'collections.abc'
 
 __all__ = [
     # Enums and dataclasses
-    'EndpointMode',
     'DataFrameLibrary',
     'PaginationStyle',
     'EndpointFunctionConfig',
@@ -68,32 +68,16 @@ __all__ = [
     # Builder classes
     'ParameterASTBuilder',
     'FunctionSignatureBuilder',
-    # Base request functions
-    'base_request_fn',
-    'base_async_request_fn',
     'request_fn',
     'async_request_fn',
     # Helper functions
     'clean_docstring',
     'get_parameters',
     'get_base_call_keywords',
-    'build_header_params',
-    'build_query_params',
-    'build_path_params',
-    'build_param_styles',
     'flattened_body_args',
-    'build_body_params',
     'prepare_call_from_parameters',
     'build_default_client_code',
     'pagination_owned_param_names',
-    # Convenience functions
-    'build_standalone_endpoint_fn',
-    'build_delegating_endpoint_fn',
-    'build_standalone_dataframe_fn',
-    'build_delegating_dataframe_fn',
-    'build_standalone_paginated_fn',
-    'build_standalone_paginated_iter_fn',
-    'build_standalone_paginated_dataframe_fn',
 ]
 
 
@@ -102,29 +86,11 @@ __all__ = [
 # =============================================================================
 
 
-class EndpointMode(Enum):
-    """Mode of endpoint function generation."""
-
-    STANDALONE = 'standalone'
-    """Standalone function that uses a Client instance internally."""
-
-    DELEGATING = 'delegating'
-    """Delegating function that calls _get_client().method_name()."""
-
-
 class DataFrameLibrary(Enum):
     """DataFrame library for DataFrame endpoint functions."""
 
     PANDAS = 'pandas'
     POLARS = 'polars'
-
-
-class PaginationStyle(Enum):
-    """Pagination style for paginated endpoint functions."""
-
-    OFFSET = 'offset'
-    CURSOR = 'cursor'
-    PAGE = 'page'
 
 
 @dataclass(frozen=True)
@@ -136,8 +102,8 @@ class _StyleSpec:
         knob_type: Its type (``int`` / ``str``), always ``| None``.
         knob_default: Passed for an unset knob (``offset or 0``); None passes
             the knob as is.
-        start_key / size_key: The pagination config keys naming the spec's
-            position and page-size parameters, with their conventional names.
+        start_param / size_param: Read the spec's position and page-size
+            parameter names from a ``PaginationMethodConfig``.
         runtime: The item-level runtime helpers, ``paginate_<runtime>`` /
             ``iterate_<runtime>``, which take the start as ``start_<runtime>``.
         fetcher: The page-level runtime helper, which takes it as ``knob``.
@@ -146,23 +112,23 @@ class _StyleSpec:
     knob: str
     knob_type: str
     knob_default: int | None
-    start_key: tuple[str, str]
-    size_key: tuple[str, str]
+    start_param: Callable[[PaginationMethodConfig], str]
+    size_param: Callable[[PaginationMethodConfig], str]
     runtime: str
     fetcher: str
 
 
 _STYLES: dict[PaginationStyle, _StyleSpec] = {
     PaginationStyle.OFFSET: _StyleSpec(
-        'offset', 'int', 0, ('offset_param', 'offset'), ('limit_param', 'limit'),
+        'offset', 'int', 0, lambda c: c.offset_param, lambda c: c.limit_param,
         'offset', 'fetch_offset_page',
     ),
     PaginationStyle.CURSOR: _StyleSpec(
-        'cursor', 'str', None, ('cursor_param', 'cursor'), ('limit_param', 'limit'),
+        'cursor', 'str', None, lambda c: c.cursor_param, lambda c: c.limit_param,
         'cursor', 'fetch_cursor_page',
     ),
     PaginationStyle.PAGE: _StyleSpec(
-        'page', 'int', 1, ('page_param', 'page'), ('per_page_param', 'per_page'),
+        'page', 'int', 1, lambda c: c.page_param, lambda c: c.per_page_param,
         'page', 'fetch_numbered_page',
     ),
 }  # fmt: skip
@@ -187,7 +153,7 @@ def pagination_start_knob(
 
 def pagination_omits_page_size(
     pagination_style: PaginationStyle | str | None,
-    pagination_config: dict | None,
+    pagination_config: PaginationMethodConfig | None,
 ) -> bool:
     """Whether a paginated function drops its ``page_size`` knob.
 
@@ -196,12 +162,12 @@ def pagination_omits_page_size(
     """
     if _style_spec(pagination_style) is not _STYLES[PaginationStyle.CURSOR]:
         return False
-    return not (pagination_config or {}).get('send_page_size', True)
+    return not (pagination_config or PaginationMethodConfig()).send_page_size
 
 
 def pagination_fields(
     pagination_style: PaginationStyle | str | None,
-    pagination_config: dict | None,
+    pagination_config: PaginationMethodConfig | None,
 ) -> list[tuple[str, str, str]]:
     """``(wire name, fetch_page argument, location)`` of each paging field.
 
@@ -211,28 +177,16 @@ def pagination_fields(
     spec = _style_spec(pagination_style)
     if spec is None:
         return []
-    config = pagination_config or {}
-    fields = [
-        (
-            config.get(spec.start_key[0]) or spec.start_key[1],
-            '_start',
-            config.get('cursor_location', 'query'),
-        )
-    ]
+    config = pagination_config or PaginationMethodConfig()
+    fields = [(spec.start_param(config), '_start', config.cursor_location)]
     if not pagination_omits_page_size(pagination_style, config):
-        fields.append(
-            (
-                config.get(spec.size_key[0]) or spec.size_key[1],
-                '_size',
-                config.get('limit_location', 'query'),
-            )
-        )
+        fields.append((spec.size_param(config), '_size', config.limit_location))
     return fields
 
 
 def pagination_owned_param_names(
     pagination_style: PaginationStyle | str | None,
-    pagination_config: dict | None,
+    pagination_config: PaginationMethodConfig | None,
 ) -> set[str]:
     """The spec parameter names a paginated function drives itself.
 
@@ -242,16 +196,14 @@ def pagination_owned_param_names(
     spec = _style_spec(pagination_style)
     if spec is None:
         return set()
-    config = pagination_config or {}
-    return {
-        config.get(key) or fallback for key, fallback in (spec.start_key, spec.size_key)
-    }
+    config = pagination_config or PaginationMethodConfig()
+    return {spec.start_param(config), spec.size_param(config)}
 
 
 def strip_pagination_body_fields(
     request_body_info: RequestBodyInfo | None,
     pagination_style: PaginationStyle | str | None,
-    pagination_config: dict | None,
+    pagination_config: PaginationMethodConfig | None,
 ) -> RequestBodyInfo | None:
     """``request_body_info`` without the flattened fields the paginator owns."""
     if request_body_info is None or request_body_info.flattened_fields is None:
@@ -871,8 +823,6 @@ class EndpointFunctionConfig:
         response_infos: List of ResponseInfo objects for status code handling.
         docs: Optional docstring for the generated function.
         is_async: Whether to generate an async function.
-        mode: The generation mode (standalone or delegating).
-        client_method_name: For delegating mode, the client method to call.
         dataframe_library: For DataFrame functions, which library to use.
         dataframe_path: For DataFrame functions, the default path parameter.
     """
@@ -886,13 +836,11 @@ class EndpointFunctionConfig:
     response_infos: list[ResponseInfo] | None = None
     docs: str | None = None
     is_async: bool = False
-    mode: EndpointMode = EndpointMode.STANDALONE
-    client_method_name: str | None = None
     dataframe_library: DataFrameLibrary | None = None
     dataframe_path: str | None = None
     # Pagination config
     pagination_style: PaginationStyle | None = None
-    pagination_config: dict | None = None  # Contains offset_param, limit_param, etc.
+    pagination_config: PaginationMethodConfig | None = None
     is_iterator: bool = False  # If True, generates _iter function
     # 'page' -> one Page (the ``_page`` variant); 'pages' -> an iterator of
     # pages (``_pages``); None -> the item-level functions.
@@ -913,6 +861,31 @@ class EndpointFunctionConfig:
     with_response: bool = False
 
 
+class EndpointVariantFields(TypedDict, total=False):
+    """The ``EndpointFunctionConfig`` fields that differ between variants.
+
+    Everything except what the endpoint itself fixes (name, method, path,
+    parameters, body, docs) and ``is_async``.
+    """
+
+    response_type: Type | None
+    response_infos: list[ResponseInfo] | None
+    dataframe_library: DataFrameLibrary | None
+    dataframe_path: str | None
+    pagination_style: PaginationStyle | None
+    pagination_config: PaginationMethodConfig | None
+    is_iterator: bool
+    page_mode: Literal['page', 'pages'] | None
+    is_paginated_dataframe: bool
+    item_type_ast: ast.expr | None
+    item_type_imports: dict[str, set[str]] | None
+    unwrap_data_path: str | None
+    unwrap_type_ast: ast.expr | None
+    unwrap_type_imports: dict[str, set[str]] | None
+    response_type_imports: dict[str, set[str]] | None
+    with_response: bool
+
+
 # =============================================================================
 # Endpoint Function Factory
 # =============================================================================
@@ -930,7 +903,6 @@ class EndpointFunctionFactory:
         ...     method='get',
         ...     path='/pet/{petId}',
         ...     parameters=[...],
-        ...     mode=EndpointMode.STANDALONE,
         ... )
         >>> factory = EndpointFunctionFactory(config)
         >>> func_ast, imports = factory.build()
@@ -979,10 +951,8 @@ class EndpointFunctionFactory:
                 body = self._build_paginated_body()
         elif self.config.dataframe_library:
             body = self._build_dataframe_body()
-        elif self.config.mode == EndpointMode.STANDALONE:
-            body = self._build_standalone_body()
         else:
-            body = self._build_delegating_body()
+            body = self._build_standalone_body()
 
         returns = self._build_return_type()
 
@@ -1028,15 +998,14 @@ class EndpointFunctionFactory:
             # Paginated DataFrame functions don't need it - data is already extracted
             builder.add_path_parameter(default=self.config.dataframe_path)
 
-        if self.config.mode == EndpointMode.STANDALONE:
-            builder.add_client_parameter()
+        builder.add_client_parameter()
 
         return builder.build()
 
     def _add_pagination_parameters(self, builder: FunctionSignatureBuilder) -> None:
         """Add pagination-specific parameters to the signature builder."""
-        pag_config = self.config.pagination_config or {}
-        default_page_size = pag_config.get('default_page_size', 100)
+        pag_config = self.config.pagination_config or PaginationMethodConfig()
+        default_page_size = pag_config.default_page_size
 
         # offset: int | None = None  /  cursor: str | None  /  page: int | None
         start_knob = pagination_start_knob(self.config.pagination_style)
@@ -1319,31 +1288,6 @@ class EndpointFunctionFactory:
             expr = _attr(expr, part)
         return expr
 
-    def _build_delegating_body(self) -> list[ast.stmt]:
-        """Build the body for a delegating endpoint function.
-
-        Pure forwarder: create a fresh ``Client()`` and call the same-named
-        method on it, optionally awaited. Composed via
-        :class:`BodyStatementBuilder` so the flow reads top-to-bottom.
-        """
-        from otterapi.codegen._body_builder import BodyStatementBuilder
-
-        builder = BodyStatementBuilder()
-        if self.config.docs:
-            builder.add_docstring(self.config.docs)
-
-        call_args, call_keywords = self._build_delegating_call_args()
-        method_name = self.config.client_method_name or self.config.fn_name
-        client_call: ast.expr = _call(
-            func=_attr(_call(_name('Client')), method_name),
-            args=call_args,
-            keywords=call_keywords,
-        )
-        if self.config.is_async:
-            client_call = ast.Await(value=client_call)
-
-        return builder.add_return(client_call).build()
-
     # ------------------------------------------------------------------
     # Shared pagination call/keyword construction.
     #
@@ -1360,10 +1304,10 @@ class EndpointFunctionFactory:
         return spec
 
     def _next_cursor_getter(
-        self, pag_config: dict, extract_items: ast.Lambda
+        self, pag_config: PaginationMethodConfig, extract_items: ast.Lambda
     ) -> ast.expr:
         """``get_next_cursor``: from the response, from the last item, or None."""
-        if pag_config.get('next_cursor_from') == 'last_item':
+        if pag_config.next_cursor_from == 'last_item':
             # lambda page: last_item_value(<items of page>, 'cursor')
             return ast.Lambda(
                 args=copy.deepcopy(extract_items.args),
@@ -1372,12 +1316,12 @@ class EndpointFunctionFactory:
                     args=[
                         copy.deepcopy(extract_items.body),
                         ast.Constant(
-                            value=pag_config.get('next_cursor_item_path') or 'cursor'
+                            value=pag_config.next_cursor_item_path or 'cursor'
                         ),
                     ],
                 ),
             )
-        next_cursor_path = pag_config.get('next_cursor_path')
+        next_cursor_path = pag_config.next_cursor_path
         if next_cursor_path:
             return self._build_extract_lambda(next_cursor_path)
         return ast.Lambda(
@@ -1395,8 +1339,8 @@ class EndpointFunctionFactory:
         """
         spec = self._spec()
         style = self.config.pagination_style
-        pag_config = self.config.pagination_config or {}
-        extract_items = self._build_extract_lambda(pag_config.get('data_path'))
+        pag_config = self.config.pagination_config or PaginationMethodConfig()
+        extract_items = self._build_extract_lambda(pag_config.data_path)
         keywords = [
             ast.keyword(arg='fetch_page', value=_name('fetch_page')),
             ast.keyword(arg='extract_items', value=extract_items),
@@ -1408,21 +1352,16 @@ class EndpointFunctionFactory:
                     value=self._next_cursor_getter(pag_config, extract_items),
                 )
             )
-        getters = (
-            [('get_total_pages', 'total_pages_path')]
-            if style == PaginationStyle.PAGE
-            else []
-        )
+        getters: list[tuple[str, str | None]] = []
+        if style == PaginationStyle.PAGE:
+            getters.append(('get_total_pages', pag_config.total_pages_path))
         # paginate_page / iterate_page take no get_total.
         if prefix is None or style != PaginationStyle.PAGE:
-            getters.append(('get_total', 'total_path'))
-        for keyword, path_key in getters:
-            if pag_config.get(path_key):
+            getters.append(('get_total', pag_config.total_path))
+        for keyword, path in getters:
+            if path:
                 keywords.append(
-                    ast.keyword(
-                        arg=keyword,
-                        value=self._build_extract_lambda(pag_config[path_key]),
-                    )
+                    ast.keyword(arg=keyword, value=self._build_extract_lambda(path))
                 )
         start: ast.expr = _name(spec.knob)
         if spec.knob_default is not None:
@@ -1484,9 +1423,7 @@ class EndpointFunctionFactory:
     def _build_dataframe_body(self) -> list[ast.stmt]:
         """Build the body for a DataFrame endpoint function.
 
-        Composed via :class:`BodyStatementBuilder` so the two modes
-        (standalone vs delegating) read top-to-bottom instead of weaving
-        AST construction in line with control flow.
+        Composed via :class:`BodyStatementBuilder`.
         """
         from otterapi.codegen._body_builder import BodyStatementBuilder
 
@@ -1500,20 +1437,6 @@ class EndpointFunctionFactory:
         docstring = (self.config.docs or '') + f'\n\nReturns:\n    {return_type_str}'
 
         builder = BodyStatementBuilder().add_docstring(docstring)
-
-        if self.config.mode != EndpointMode.STANDALONE:
-            # Delegating mode: defer to the corresponding method on a fresh
-            # ``Client()`` instance.
-            call_args, call_keywords = self._build_delegating_call_args()
-            method_name = self.config.client_method_name or self.config.fn_name
-            client_call: ast.expr = _call(
-                func=_attr(_call(_name('Client')), method_name),
-                args=call_args,
-                keywords=call_keywords,
-            )
-            if self.config.is_async:
-                client_call = ast.Await(value=client_call)
-            return builder.add_return(client_call).build()
 
         request_method = (
             '_request_json_async' if self.config.is_async else '_request_json'
@@ -1653,7 +1576,7 @@ class EndpointFunctionFactory:
 
     def _build_fetch_page_params_dict(self) -> ast.Dict:
         """The ``params`` dict: query-located paging fields plus passthrough params."""
-        pag_config = self.config.pagination_config or {}
+        pag_config = self.config.pagination_config or PaginationMethodConfig()
         fields = pagination_fields(self.config.pagination_style, pag_config)
         param_keys: list[ast.expr | None] = [
             ast.Constant(value=wire) for wire, _, loc in fields if loc == 'query'
@@ -1662,11 +1585,11 @@ class EndpointFunctionFactory:
             _name(arg) for _, arg, loc in fields if loc == 'query'
         ]
         skip_params = {
-            pag_config.get('offset_param'),
-            pag_config.get('limit_param'),
-            pag_config.get('cursor_param'),
-            pag_config.get('page_param'),
-            pag_config.get('per_page_param'),
+            pag_config.offset_param,
+            pag_config.limit_param,
+            pag_config.cursor_param,
+            pag_config.page_param,
+            pag_config.per_page_param,
         }
         for param in self.config.parameters or []:
             if param.location == 'query' and param.name not in skip_params:
@@ -1884,340 +1807,6 @@ class EndpointFunctionFactory:
 
         return request_keywords
 
-    def _build_delegating_call_args(
-        self,
-    ) -> tuple[list[ast.expr], list[ast.keyword]]:
-        """Build the arguments for a delegating client method call."""
-        call_args: list[ast.expr] = []
-        call_keywords: list[ast.keyword] = []
-
-        builder = FunctionSignatureBuilder()
-        builder.add_parameters(self.config.parameters)
-        builder.add_request_body(self.config.request_body_info)
-
-        if self.config.dataframe_library:
-            builder.add_path_parameter(default=self.config.dataframe_path)
-
-        signature = builder.build()
-
-        for arg in signature.args:
-            call_args.append(_name(arg.arg))
-
-        for kwarg in signature.kwonlyargs:
-            call_keywords.append(ast.keyword(arg=kwarg.arg, value=_name(kwarg.arg)))
-
-        call_keywords.append(ast.keyword(arg=None, value=_name('kwargs')))
-
-        return call_args, call_keywords
-
-
-# =============================================================================
-# Base Request Function Generation
-# =============================================================================
-
-
-def _get_base_request_arguments() -> tuple[list[ast.arg], list[ast.arg], ast.arg]:
-    """Build the argument signature for base request functions.
-
-    Returns:
-        A tuple of (args, kwonlyargs, kwargs).
-    """
-    args = [
-        _argument('method', _name('str')),
-        _argument('path', _name('str')),
-    ]
-    kwonlyargs = [
-        _argument(
-            'response_model',
-            _union_expr([_subscript('Type', _name('T')), ast.Constant(value=None)]),
-        ),
-        _argument('supported_status_codes', _subscript('list', _name('int'))),
-        _argument('timeout', _union_expr([_name('float'), ast.Constant(value=None)])),
-        _argument('stream', _name('bool')),
-    ]
-    kwargs = _argument('kwargs', _name('Any'))
-
-    return args, kwonlyargs, kwargs
-
-
-def _build_url_fstring(base_url_var: str = 'BASE_URL') -> ast.JoinedStr:
-    """Build an f-string AST node for URL construction.
-
-    Args:
-        base_url_var: The variable name containing the base URL.
-
-    Returns:
-        An AST JoinedStr node representing f"{base_url_var}{path}".
-    """
-    return ast.JoinedStr(
-        values=[
-            ast.FormattedValue(value=_name(base_url_var), conversion=-1),
-            ast.FormattedValue(value=_name('path'), conversion=-1),
-        ]
-    )
-
-
-def _build_response_validation_body() -> list[ast.stmt]:
-    """Build the shared response validation AST statements.
-
-    Returns:
-        List of AST statements for response validation.
-    """
-    stream_check = ast.If(
-        test=_name('stream'),
-        body=[ast.Return(value=_name('response'))],
-        orelse=[],
-    )
-
-    return [
-        ast.If(
-            test=ast.BoolOp(
-                op=ast.Or(),
-                values=[
-                    ast.UnaryOp(op=ast.Not(), operand=_name('supported_status_codes')),
-                    ast.Compare(
-                        left=_attr('response', 'status_code'),
-                        ops=[ast.NotIn()],
-                        comparators=[_name('supported_status_codes')],
-                    ),
-                ],
-            ),
-            body=[ast.Expr(value=_call(func=_attr('response', 'raise_for_status')))],
-            orelse=[],
-        ),
-        stream_check,
-        _assign(
-            target=_name('content_type'),
-            value=_call(
-                func=_attr(_attr('response', 'headers'), 'get'),
-                args=[ast.Constant(value='content-type'), ast.Constant(value='')],
-            ),
-        ),
-        ast.If(
-            test=ast.BoolOp(
-                op=ast.Or(),
-                values=[
-                    ast.Compare(
-                        left=ast.Constant(value=MediaType.JSON),
-                        ops=[ast.In()],
-                        comparators=[_name('content_type')],
-                    ),
-                    _call(
-                        func=_attr(_name('content_type'), 'endswith'),
-                        args=[ast.Constant(value='+json')],
-                    ),
-                ],
-            ),
-            body=[
-                _assign(
-                    target=_name('data'),
-                    value=_call(func=_attr('response', 'json')),
-                ),
-                ast.If(
-                    test=ast.UnaryOp(op=ast.Not(), operand=_name('response_model')),
-                    body=[ast.Return(value=_name('data'))],
-                    orelse=[],
-                ),
-                _assign(
-                    target=_name('validated_data'),
-                    value=_call(
-                        func=_attr(
-                            _call(
-                                func=_name('TypeAdapter'),
-                                args=[_name('response_model')],
-                            ),
-                            'validate_python',
-                        ),
-                        args=[_name('data')],
-                    ),
-                ),
-                ast.If(
-                    test=_call(
-                        func=_name('isinstance'),
-                        args=[_name('validated_data'), _name('RootModel')],
-                    ),
-                    body=[ast.Return(value=_attr('validated_data', 'root'))],
-                    orelse=[],
-                ),
-                ast.Return(value=_name('validated_data')),
-            ],
-            orelse=[
-                ast.If(
-                    test=_call(
-                        func=_attr(_name('content_type'), 'startswith'),
-                        args=[ast.Constant(value='text/')],
-                    ),
-                    body=[
-                        ast.Return(value=_attr('response', 'text')),
-                    ],
-                    orelse=[
-                        ast.If(
-                            test=ast.BoolOp(
-                                op=ast.Or(),
-                                values=[
-                                    ast.Compare(
-                                        left=ast.Constant(value=MediaType.OCTET_STREAM),
-                                        ops=[ast.In()],
-                                        comparators=[_name('content_type')],
-                                    ),
-                                    _call(
-                                        func=_attr(_name('content_type'), 'startswith'),
-                                        args=[ast.Constant(value='image/')],
-                                    ),
-                                    _call(
-                                        func=_attr(_name('content_type'), 'startswith'),
-                                        args=[ast.Constant(value='audio/')],
-                                    ),
-                                    _call(
-                                        func=_attr(_name('content_type'), 'startswith'),
-                                        args=[ast.Constant(value='video/')],
-                                    ),
-                                    _call(
-                                        func=_attr(_name('content_type'), 'startswith'),
-                                        args=[ast.Constant(value='application/pdf')],
-                                    ),
-                                ],
-                            ),
-                            body=[
-                                ast.Return(value=_attr('response', 'content')),
-                            ],
-                            orelse=[
-                                ast.Return(value=_name('response')),
-                            ],
-                        ),
-                    ],
-                ),
-            ],
-        ),
-    ]
-
-
-def _build_base_request_fn(
-    is_async: bool,
-    base_url_var: str = 'BASE_URL',
-) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ImportDict]:
-    """Build a base request function (sync or async).
-
-    Args:
-        is_async: If True, generates an async function; otherwise sync.
-        base_url_var: The variable name containing the base URL configuration.
-
-    Returns:
-        A tuple of (function_ast, imports).
-    """
-    args, kwonlyargs, kwargs = _get_base_request_arguments()
-    url_fstring = _build_url_fstring(base_url_var)
-    validation_body = _build_response_validation_body()
-
-    request_keywords = [
-        ast.keyword(arg=None, value=_name('kwargs')),
-        ast.keyword(
-            arg='timeout',
-            value=_name('timeout'),
-        ),
-    ]
-
-    if is_async:
-        request_call: ast.expr = ast.Await(
-            value=_call(
-                func=_attr('client', 'request'),
-                args=[_name('method'), url_fstring],
-                keywords=request_keywords,
-            )
-        )
-        inner_body = [
-            _assign(target=_name('response'), value=request_call),
-            *validation_body,
-        ]
-        body: list[ast.stmt] = [
-            ast.AsyncWith(
-                items=[
-                    ast.withitem(
-                        context_expr=_call(func=_name('AsyncClient')),
-                        optional_vars=_name('client'),
-                    )
-                ],
-                body=inner_body,
-            )
-        ]
-        func_builder: Callable[..., ast.FunctionDef | ast.AsyncFunctionDef] = (
-            _async_func
-        )
-        func_name = 'request_async'
-        http_imports = {HTTP_MODULE: {'AsyncClient'}}
-    else:
-        request_call = _call(
-            func=_name('request'),
-            args=[_name('method'), url_fstring],
-            keywords=request_keywords,
-        )
-        body = [
-            _assign(target=_name('response'), value=request_call),
-            *validation_body,
-        ]
-        func_builder = _func
-        func_name = 'request_sync'
-        http_imports = {HTTP_MODULE: {'request'}}
-
-    func_ast = func_builder(
-        name=func_name,
-        args=args,
-        body=body,
-        kwargs=kwargs,
-        kwonlyargs=kwonlyargs,
-        kw_defaults=[
-            _name('Json'),
-            ast.Constant(value=None),
-            ast.Constant(value=None),
-            ast.Constant(value=False),
-        ],
-        returns=_name('T'),
-    )
-
-    imports: ImportDict = {
-        **http_imports,
-        'pydantic': {'TypeAdapter', 'Json', 'RootModel'},
-        'typing': {'Any', 'Type', 'TypeVar'},
-    }
-
-    return func_ast, imports
-
-
-def base_request_fn(
-    base_url_var: str = 'BASE_URL',
-) -> tuple[ast.FunctionDef, ImportDict]:
-    """Generate a synchronous base request function.
-
-    Creates a `request_sync` function that handles HTTP requests with response
-    validation and model deserialization.
-
-    Args:
-        base_url_var: The variable name containing the base URL configuration.
-
-    Returns:
-        A tuple of (function_ast, imports) for the sync request function.
-    """
-    fn, imports = _build_base_request_fn(is_async=False, base_url_var=base_url_var)
-    return cast(ast.FunctionDef, fn), imports
-
-
-def base_async_request_fn(
-    base_url_var: str = 'BASE_URL',
-) -> tuple[ast.AsyncFunctionDef, ImportDict]:
-    """Generate an asynchronous base request function.
-
-    Creates a `request_async` function that handles HTTP requests with response
-    validation and model deserialization using httpx2.AsyncClient.
-
-    Args:
-        base_url_var: The variable name containing the base URL configuration.
-
-    Returns:
-        A tuple of (function_ast, imports) for the async request function.
-    """
-    fn, imports = _build_base_request_fn(is_async=True, base_url_var=base_url_var)
-    return cast(ast.AsyncFunctionDef, fn), imports
-
 
 # =============================================================================
 # Parameter and Call Building Helpers
@@ -2331,79 +1920,6 @@ def get_base_call_keywords(
         keywords.append(ast.keyword(arg=body_param_name, value=body_expr))
 
     return keywords
-
-
-def build_header_params(
-    parameters: list[Parameter],
-) -> ast.Dict | None:
-    """Build a dictionary AST node for header parameters.
-
-    Args:
-        parameters: List of Parameter objects to filter for headers.
-
-    Returns:
-        An AST Dict node for header parameters, or None if no header params.
-    """
-    return ParameterASTBuilder.build_header_params(parameters)
-
-
-def build_query_params(
-    parameters: list[Parameter],
-) -> ast.Dict | None:
-    """Build a dictionary AST node for query parameters.
-
-    Args:
-        parameters: List of Parameter objects to filter for query params.
-
-    Returns:
-        An AST Dict node for query parameters, or None if no query params.
-    """
-    return ParameterASTBuilder.build_query_params(parameters)
-
-
-def build_param_styles(
-    parameters: list[Parameter],
-) -> ast.Dict | None:
-    """Build the ``param_styles`` mapping for non-default query parameters.
-
-    Args:
-        parameters: List of Parameter objects to inspect.
-
-    Returns:
-        An AST Dict node, or None when every query parameter uses the
-        OpenAPI default serialization.
-    """
-    return ParameterASTBuilder.build_param_styles(parameters)
-
-
-def build_path_params(
-    path: str,
-    parameters: list[Parameter],
-) -> ast.expr:
-    """Build an f-string or constant for the request path.
-
-    Args:
-        path: The OpenAPI path string with placeholders.
-        parameters: List of Parameter objects to map placeholders to variables.
-
-    Returns:
-        An AST expression (JoinedStr for f-strings, Constant for static paths).
-    """
-    return ParameterASTBuilder.build_path_expr(path, parameters)
-
-
-def build_body_params(
-    body: RequestBodyInfo | None,
-) -> tuple[ast.expr | None, str | None]:
-    """Build an AST expression for the request body parameter.
-
-    Args:
-        body: The RequestBodyInfo object, or None if no body.
-
-    Returns:
-        A tuple of (body_expr, httpx_param_name).
-    """
-    return ParameterASTBuilder.build_body_expr(body)
 
 
 def prepare_call_from_parameters(
@@ -2755,68 +2271,8 @@ def build_default_client_code() -> tuple[list[ast.stmt], ImportDict]:
 
 
 # =============================================================================
-# Convenience Functions (Factory Wrappers)
+# Raw responses
 # =============================================================================
-
-
-def build_standalone_endpoint_fn(
-    fn_name: str,
-    method: str,
-    path: str,
-    parameters: list[Parameter] | None,
-    request_body_info: RequestBodyInfo | None,
-    response_type: Type | None,
-    response_infos: list[ResponseInfo] | None = None,
-    docs: str | None = None,
-    is_async: bool = False,
-    unwrap_data_path: str | None = None,
-    unwrap_type_ast: ast.expr | None = None,
-    unwrap_type_imports: dict[str, set[str]] | None = None,
-    response_type_imports: dict[str, set[str]] | None = None,
-    with_response: bool = False,
-) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ImportDict]:
-    """Build a standalone endpoint function with full implementation.
-
-    This is a convenience wrapper around EndpointFunctionFactory.
-
-    Args:
-        fn_name: The function name to generate.
-        method: HTTP method (GET, POST, etc.).
-        path: The API path with optional placeholders.
-        parameters: List of Parameter objects for the endpoint.
-        request_body_info: RequestBodyInfo object for the request body, or None.
-        response_type: The response Type for the return annotation.
-        response_infos: List of ResponseInfo objects for status code handling.
-        docs: Optional docstring for the generated function.
-        is_async: Whether to generate an async function.
-        unwrap_data_path: If set, extract response.{path} and return it.
-        unwrap_type_ast: The AST for the unwrapped return type.
-        unwrap_type_imports: Imports needed for the unwrapped return type.
-        response_type_imports: Imports needed for model names in response type.
-        with_response: Build the ``_with_response`` variant, returning a
-            ``RawResponse`` whose ``parse()`` gives the usual result.
-
-    Returns:
-        A tuple of (function_ast, imports).
-    """
-    config = EndpointFunctionConfig(
-        fn_name=fn_name,
-        method=method,
-        path=path,
-        parameters=parameters,
-        request_body_info=request_body_info,
-        response_type=response_type,
-        response_infos=response_infos,
-        docs=docs,
-        is_async=is_async,
-        mode=EndpointMode.STANDALONE,
-        unwrap_data_path=unwrap_data_path,
-        unwrap_type_ast=unwrap_type_ast,
-        unwrap_type_imports=unwrap_type_imports,
-        response_type_imports=response_type_imports,
-        with_response=with_response,
-    )
-    return EndpointFunctionFactory(config).build()
 
 
 _RAW_NAMES = frozenset({'Response', 'bytes', 'str'})
@@ -2853,347 +2309,3 @@ def endpoint_supports_with_response(response_type: Type | None) -> bool:
         and response_type.annotation_ast is not None
         and not is_raw_response_type(response_type)
     )
-
-
-def build_delegating_endpoint_fn(
-    fn_name: str,
-    client_method_name: str,
-    parameters: list[Parameter] | None,
-    request_body_info: RequestBodyInfo | None,
-    response_type: Type | None,
-    docs: str | None = None,
-    is_async: bool = False,
-) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ImportDict]:
-    """Build an endpoint function that delegates to a client method.
-
-    This is a convenience wrapper around EndpointFunctionFactory.
-
-    Args:
-        fn_name: The function name to generate.
-        client_method_name: The client method to delegate to.
-        parameters: List of Parameter objects for the endpoint.
-        request_body_info: RequestBodyInfo object for the request body, or None.
-        response_type: The response Type for the return annotation.
-        docs: Optional docstring for the generated function.
-        is_async: Whether to generate an async function.
-
-    Returns:
-        A tuple of (function_ast, imports).
-    """
-    config = EndpointFunctionConfig(
-        fn_name=fn_name,
-        method='',
-        path='',
-        parameters=parameters,
-        request_body_info=request_body_info,
-        response_type=response_type,
-        docs=docs,
-        is_async=is_async,
-        mode=EndpointMode.DELEGATING,
-        client_method_name=client_method_name,
-    )
-    return EndpointFunctionFactory(config).build()
-
-
-def build_standalone_dataframe_fn(
-    fn_name: str,
-    method: str,
-    path: str,
-    parameters: list[Parameter] | None,
-    request_body_info: RequestBodyInfo | None,
-    library: Literal['pandas', 'polars'],
-    default_path: str | None = None,
-    docs: str | None = None,
-    is_async: bool = False,
-) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ImportDict]:
-    """Build a standalone DataFrame endpoint function.
-
-    This is a convenience wrapper around EndpointFunctionFactory.
-
-    Args:
-        fn_name: The function name to generate.
-        method: HTTP method (GET, POST, etc.).
-        path: The API path with optional placeholders.
-        parameters: List of Parameter objects for the endpoint.
-        request_body_info: RequestBodyInfo object for the request body, or None.
-        library: The DataFrame library ('pandas' or 'polars').
-        default_path: Default path value for the path parameter.
-        docs: Optional docstring for the generated function.
-        is_async: Whether to generate an async function.
-
-    Returns:
-        A tuple of (function_ast, imports).
-    """
-    df_library = (
-        DataFrameLibrary.PANDAS if library == 'pandas' else DataFrameLibrary.POLARS
-    )
-    config = EndpointFunctionConfig(
-        fn_name=fn_name,
-        method=method,
-        path=path,
-        parameters=parameters,
-        request_body_info=request_body_info,
-        response_type=None,
-        docs=docs,
-        is_async=is_async,
-        mode=EndpointMode.STANDALONE,
-        dataframe_library=df_library,
-        dataframe_path=default_path,
-    )
-    return EndpointFunctionFactory(config).build()
-
-
-def build_standalone_paginated_dataframe_fn(
-    fn_name: str,
-    method: str,
-    path: str,
-    parameters: list[Parameter] | None,
-    request_body_info: RequestBodyInfo | None,
-    response_type: Type | None,
-    pagination_style: str,
-    pagination_config: dict,
-    library: Literal['pandas', 'polars'],
-    item_type_ast: ast.expr | None = None,
-    item_type_imports: dict[str, set[str]] | None = None,
-    docs: str | None = None,
-    is_async: bool = False,
-) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ImportDict]:
-    """Build a standalone paginated DataFrame endpoint function.
-
-    This function fetches all paginated items and returns them as a DataFrame.
-
-    Args:
-        fn_name: The function name to generate.
-        method: HTTP method (GET, POST, etc.).
-        path: The API path with optional placeholders.
-        parameters: List of Parameter objects for the endpoint.
-        request_body_info: RequestBodyInfo object for the request body, or None.
-        response_type: The response Type for parsing.
-        pagination_style: The pagination style ('offset', 'cursor', 'page').
-        pagination_config: Dict with pagination parameter names and paths.
-        library: The DataFrame library ('pandas' or 'polars').
-        item_type_ast: AST for the item type in the list.
-        item_type_imports: Imports needed for the item type.
-        docs: Optional docstring for the generated function.
-        is_async: Whether to generate an async function.
-
-    Returns:
-        A tuple of (function_ast, imports).
-    """
-    pag_style = PaginationStyle(pagination_style)
-    df_library = (
-        DataFrameLibrary.PANDAS if library == 'pandas' else DataFrameLibrary.POLARS
-    )
-    config = EndpointFunctionConfig(
-        fn_name=fn_name,
-        method=method,
-        path=path,
-        parameters=parameters,
-        request_body_info=request_body_info,
-        response_type=response_type,
-        docs=docs,
-        is_async=is_async,
-        mode=EndpointMode.STANDALONE,
-        pagination_style=pag_style,
-        pagination_config=pagination_config,
-        is_paginated_dataframe=True,
-        dataframe_library=df_library,
-        item_type_ast=item_type_ast,
-        item_type_imports=item_type_imports,
-    )
-    return EndpointFunctionFactory(config).build()
-
-
-def build_delegating_dataframe_fn(
-    fn_name: str,
-    client_method_name: str,
-    parameters: list[Parameter] | None,
-    request_body_info: RequestBodyInfo | None,
-    library: Literal['pandas', 'polars'],
-    default_path: str | None = None,
-    docs: str | None = None,
-    is_async: bool = False,
-) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ImportDict]:
-    """Build a DataFrame endpoint function that delegates to a client method.
-
-    This is a convenience wrapper around EndpointFunctionFactory.
-
-    Args:
-        fn_name: The function name to generate.
-        client_method_name: The client method to delegate to.
-        parameters: List of Parameter objects for the endpoint.
-        request_body_info: RequestBodyInfo object for the request body, or None.
-        library: The DataFrame library ('pandas' or 'polars').
-        default_path: Default path value for the path parameter.
-        docs: Optional docstring for the generated function.
-        is_async: Whether to generate an async function.
-
-    Returns:
-        A tuple of (function_ast, imports).
-    """
-    df_library = (
-        DataFrameLibrary.PANDAS if library == 'pandas' else DataFrameLibrary.POLARS
-    )
-    config = EndpointFunctionConfig(
-        fn_name=fn_name,
-        method='',
-        path='',
-        parameters=parameters,
-        request_body_info=request_body_info,
-        response_type=None,
-        docs=docs,
-        is_async=is_async,
-        mode=EndpointMode.DELEGATING,
-        client_method_name=client_method_name,
-        dataframe_library=df_library,
-        dataframe_path=default_path,
-    )
-    return EndpointFunctionFactory(config).build()
-
-
-def build_standalone_paginated_fn(
-    fn_name: str,
-    method: str,
-    path: str,
-    parameters: list[Parameter] | None,
-    request_body_info: RequestBodyInfo | None,
-    response_type: Type | None,
-    pagination_style: str,
-    pagination_config: dict,
-    item_type_ast: ast.expr | None = None,
-    item_type_imports: dict[str, set[str]] | None = None,
-    docs: str | None = None,
-    is_async: bool = False,
-) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ImportDict]:
-    """Build a standalone paginated endpoint function.
-
-    This function returns all items by automatically handling pagination.
-
-    Args:
-        fn_name: The function name to generate.
-        method: HTTP method (GET, POST, etc.).
-        path: The API path with optional placeholders.
-        parameters: List of Parameter objects for the endpoint.
-        request_body_info: RequestBodyInfo object for the request body, or None.
-        response_type: The response Type for parsing.
-        pagination_style: The pagination style ('offset', 'cursor', 'page').
-        pagination_config: Dict with pagination parameter names and paths.
-        item_type_ast: AST for the item type in the list.
-        item_type_imports: Imports needed for the item type.
-        docs: Optional docstring for the generated function.
-        is_async: Whether to generate an async function.
-
-    Returns:
-        A tuple of (function_ast, imports).
-    """
-    pag_style = PaginationStyle(pagination_style)
-    config = EndpointFunctionConfig(
-        fn_name=fn_name,
-        method=method,
-        path=path,
-        parameters=parameters,
-        request_body_info=request_body_info,
-        response_type=response_type,
-        docs=docs,
-        is_async=is_async,
-        mode=EndpointMode.STANDALONE,
-        pagination_style=pag_style,
-        pagination_config=pagination_config,
-        item_type_ast=item_type_ast,
-        item_type_imports=item_type_imports,
-    )
-    return EndpointFunctionFactory(config).build()
-
-
-def build_standalone_page_fn(
-    fn_name: str,
-    method: str,
-    path: str,
-    parameters: list[Parameter] | None,
-    request_body_info: RequestBodyInfo | None,
-    response_type: Type | None,
-    pagination_style: str,
-    pagination_config: dict,
-    page_mode: Literal['page', 'pages'],
-    item_type_ast: ast.expr | None = None,
-    item_type_imports: dict[str, set[str]] | None = None,
-    docs: str | None = None,
-    is_async: bool = False,
-) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ImportDict]:
-    """Build a ``_page`` (one ``Page``) or ``_pages`` (page iterator) function.
-
-    Page objects keep what the item-level variants discard: the total, where
-    the next page starts and the validated response envelope.
-    """
-    config = EndpointFunctionConfig(
-        fn_name=fn_name,
-        method=method,
-        path=path,
-        parameters=parameters,
-        request_body_info=request_body_info,
-        response_type=response_type,
-        docs=docs,
-        is_async=is_async,
-        mode=EndpointMode.STANDALONE,
-        pagination_style=PaginationStyle(pagination_style),
-        pagination_config=pagination_config,
-        page_mode=page_mode,
-        item_type_ast=item_type_ast,
-        item_type_imports=item_type_imports,
-    )
-    return EndpointFunctionFactory(config).build()
-
-
-def build_standalone_paginated_iter_fn(
-    fn_name: str,
-    method: str,
-    path: str,
-    parameters: list[Parameter] | None,
-    request_body_info: RequestBodyInfo | None,
-    response_type: Type | None,
-    pagination_style: str,
-    pagination_config: dict,
-    item_type_ast: ast.expr | None = None,
-    item_type_imports: dict[str, set[str]] | None = None,
-    docs: str | None = None,
-    is_async: bool = False,
-) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ImportDict]:
-    """Build a standalone paginated iterator endpoint function.
-
-    This function yields items one at a time for memory-efficient streaming.
-
-    Args:
-        fn_name: The function name to generate.
-        method: HTTP method (GET, POST, etc.).
-        path: The API path with optional placeholders.
-        parameters: List of Parameter objects for the endpoint.
-        request_body_info: RequestBodyInfo object for the request body, or None.
-        response_type: The response Type for parsing.
-        pagination_style: The pagination style ('offset', 'cursor', 'page').
-        pagination_config: Dict with pagination parameter names and paths.
-        item_type_ast: AST for the item type in the list.
-        item_type_imports: Imports needed for the item type.
-        docs: Optional docstring for the generated function.
-        is_async: Whether to generate an async function.
-
-    Returns:
-        A tuple of (function_ast, imports).
-    """
-    pag_style = PaginationStyle(pagination_style)
-    config = EndpointFunctionConfig(
-        fn_name=fn_name,
-        method=method,
-        path=path,
-        parameters=parameters,
-        request_body_info=request_body_info,
-        response_type=response_type,
-        docs=docs,
-        is_async=is_async,
-        mode=EndpointMode.STANDALONE,
-        pagination_style=pag_style,
-        pagination_config=pagination_config,
-        is_iterator=True,
-        item_type_ast=item_type_ast,
-        item_type_imports=item_type_imports,
-    )
-    return EndpointFunctionFactory(config).build()
