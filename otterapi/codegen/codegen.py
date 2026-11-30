@@ -10,7 +10,7 @@ import logging
 import os
 from importlib.resources import files
 from typing import Any, Literal, cast
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 from upath import UPath
 
@@ -57,6 +57,7 @@ from otterapi.codegen.types import (
 )
 from otterapi.codegen.utils import (
     OpenAPIProcessor,
+    is_url,
     sanitize_identifier,
     sanitize_parameter_field_name,
     to_attribute_name,
@@ -778,100 +779,20 @@ class Codegen(OpenAPIProcessor):
     def _resolve_parameter_reference(
         self, param_or_ref: OpenAPIParameter | Reference
     ) -> OpenAPIParameter | None:
-        """Resolve a parameter reference to the actual Parameter object.
-
-        Args:
-            param_or_ref: Either a Parameter object or a Reference to one.
-
-        Returns:
-            The resolved Parameter object, or None if reference cannot be resolved.
-        """
-        if isinstance(param_or_ref, Reference):
-            if not param_or_ref.ref.startswith('#/components/parameters/'):
-                logger.warning(
-                    f'Unsupported parameter reference format: {param_or_ref.ref}'
-                )
-                return None
-
-            param_name = param_or_ref.ref.split('/')[-1]
-            # The adapter encapsulates "components/parameters/<name>" lookup so
-            # this call site stays agnostic of the v3.2 attribute path.
-            resolved = self._adapter.components_parameter(param_name)
-            if resolved is None:
-                logger.warning(
-                    f"Referenced parameter '{param_name}' not found in components.parameters"
-                )
-                return None
-            # Handle nested references
-            if isinstance(resolved, Reference):
-                return self._resolve_parameter_reference(resolved)
-            return resolved
-
-        return param_or_ref
+        """Resolve a parameter reference to the actual Parameter object."""
+        return self._schema_resolver().resolve_parameter(param_or_ref)
 
     def _resolve_response_reference(
         self, response_or_ref: OpenAPIResponse | Reference
     ) -> OpenAPIResponse | None:
-        """Resolve a response reference to the actual Response object.
-
-        Args:
-            response_or_ref: Either a Response object or a Reference to one.
-
-        Returns:
-            The resolved Response object, or None if reference cannot be resolved.
-        """
-        if isinstance(response_or_ref, Reference):
-            if not response_or_ref.ref.startswith('#/components/responses/'):
-                logger.warning(
-                    f'Unsupported response reference format: {response_or_ref.ref}'
-                )
-                return None
-
-            response_name = response_or_ref.ref.split('/')[-1]
-            resolved = self._adapter.components_response(response_name)
-            if resolved is None:
-                logger.warning(
-                    f"Referenced response '{response_name}' not found in components.responses"
-                )
-                return None
-            # Handle nested references
-            if isinstance(resolved, Reference):
-                return self._resolve_response_reference(resolved)
-            return resolved
-
-        return response_or_ref
+        """Resolve a response reference to the actual Response object."""
+        return self._schema_resolver().resolve_response(response_or_ref)
 
     def _resolve_request_body_reference(
         self, body_or_ref: OpenAPIRequestBody | Reference
     ) -> OpenAPIRequestBody | None:
-        """Resolve a request body reference to the actual RequestBody object.
-
-        Args:
-            body_or_ref: Either a RequestBody object or a Reference to one.
-
-        Returns:
-            The resolved RequestBody object, or None if reference cannot be resolved.
-        """
-        if isinstance(body_or_ref, Reference):
-            if not body_or_ref.ref.startswith('#/components/requestBodies/'):
-                logger.warning(
-                    f'Unsupported request body reference format: {body_or_ref.ref}'
-                )
-                return None
-
-            body_name = body_or_ref.ref.split('/')[-1]
-            resolved = self._adapter.components_request_body(body_name)
-            if resolved is None:
-                logger.warning(
-                    f"Referenced request body '{body_name}' not found in components.requestBodies"
-                )
-                return None
-            # Handle nested references
-            if isinstance(resolved, Reference):
-                return self._resolve_request_body_reference(resolved)
-            return resolved
-
-        return body_or_ref
+        """Resolve a request body reference to the actual RequestBody object."""
+        return self._schema_resolver().resolve_request_body(body_or_ref)
 
     def _extract_request_body(
         self, operation: Operation, path: str = ''
@@ -1157,16 +1078,8 @@ class Codegen(OpenAPIProcessor):
         return True
 
     def _is_absolute_url(self, url: str) -> bool:
-        """Check if a URL is absolute (has scheme and netloc).
-
-        Args:
-            url: The URL to check.
-
-        Returns:
-            True if the URL is absolute, False otherwise.
-        """
-        parsed = urlparse(url)
-        return bool(parsed.scheme and parsed.netloc)
+        """Check if a URL is absolute (has scheme and netloc)."""
+        return is_url(url)
 
     def _resolve_base_url(self) -> str:
         """Resolve the base URL from config or OpenAPI spec.

@@ -1,0 +1,119 @@
+"""Tests for unified $ref resolution and cycle protection in SchemaResolver."""
+
+from __future__ import annotations
+
+import logging
+
+import pytest
+
+from otterapi.codegen.schema import SchemaResolver
+from otterapi.exceptions import SchemaReferenceError
+from otterapi.openapi.v3_2.v3_2 import (
+    Components,
+    Info,
+    OpenAPI,
+    Parameter,
+    Reference,
+    RequestBody,
+    Response,
+    Schema,
+)
+
+
+def _doc(components: Components) -> OpenAPI:
+    return OpenAPI(
+        openapi='3.2.0',
+        info=Info(title='Refs', version='1.0'),
+        components=components,
+    )
+
+
+class TestSchemaResolverChainingAndCycles:
+    def test_follows_chained_schema_refs_and_keeps_outer_name(self):
+        doc = _doc(
+            Components(
+                schemas={
+                    'Alias': Reference(**{'$ref': '#/components/schemas/Target'}),
+                    'Target': Schema(type='string'),
+                }
+            )
+        )
+        resolver = SchemaResolver(doc)
+        schema, name = resolver.resolve_reference(
+            Reference(**{'$ref': '#/components/schemas/Alias'})
+        )
+        assert schema.type is not None
+        assert schema.type.value == 'string'
+        assert name == 'Alias'
+
+    def test_cyclic_schema_ref_raises_schema_reference_error(self):
+        doc = _doc(
+            Components(
+                schemas={
+                    'A': Reference(**{'$ref': '#/components/schemas/B'}),
+                    'B': Reference(**{'$ref': '#/components/schemas/A'}),
+                }
+            )
+        )
+        resolver = SchemaResolver(doc)
+        with pytest.raises(SchemaReferenceError, match='Circular'):
+            resolver.resolve_reference(Reference(**{'$ref': '#/components/schemas/A'}))
+
+    def test_cyclic_parameter_ref_returns_none_with_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        doc = _doc(
+            Components(
+                parameters={
+                    'P1': Reference(**{'$ref': '#/components/parameters/P2'}),
+                    'P2': Reference(**{'$ref': '#/components/parameters/P1'}),
+                }
+            )
+        )
+        resolver = SchemaResolver(doc)
+        with caplog.at_level(logging.WARNING):
+            result = resolver.resolve_parameter(
+                Reference(**{'$ref': '#/components/parameters/P1'})
+            )
+        assert result is None
+        assert 'Circular' in caplog.text
+
+    def test_chained_component_refs_resolve(self):
+        param = Parameter(name='q', **{'in': 'query'}, schema=Schema(type='string'))
+        resp = Response(description='ok')
+        body = RequestBody(content={})
+        doc = _doc(
+            Components(
+                parameters={
+                    'P1': Reference(**{'$ref': '#/components/parameters/P2'}),
+                    'P2': param,
+                },
+                responses={
+                    'R1': Reference(**{'$ref': '#/components/responses/R2'}),
+                    'R2': resp,
+                },
+                requestBodies={
+                    'B1': Reference(**{'$ref': '#/components/requestBodies/B2'}),
+                    'B2': body,
+                },
+            )
+        )
+        resolver = SchemaResolver(doc)
+        assert (
+            resolver.resolve_parameter(
+                Reference(**{'$ref': '#/components/parameters/P1'})
+            )
+            is param
+        )
+        assert (
+            resolver.resolve_response(
+                Reference(**{'$ref': '#/components/responses/R1'})
+            )
+            is resp
+        )
+        assert (
+            resolver.resolve_request_body(
+                Reference(**{'$ref': '#/components/requestBodies/B1'})
+            )
+            is body
+        )
