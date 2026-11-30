@@ -117,3 +117,23 @@ class TestSchemaResolverChainingAndCycles:
             )
             is body
         )
+
+    def test_rejects_deep_subpath_schema_pointer(self):
+        doc = _doc(Components(schemas={'Pet': Schema(type='object')}))
+        resolver = SchemaResolver(doc)
+        with pytest.raises(SchemaReferenceError, match='Unsupported reference path'):
+            resolver.resolve_reference(
+                Reference(**{'$ref': '#/components/schemas/Pet/properties/id'})
+            )
+
+    def test_type_generator_referenced_type_name_handles_missing_ref(self):
+        from otterapi.codegen.types import TypeGenerator
+
+        doc = _doc(Components(schemas={}))
+        tg = TypeGenerator(openapi=doc)
+        assert (
+            tg._referenced_type_name(
+                Reference(**{'$ref': '#/components/schemas/Missing'})
+            )
+            is None
+        )

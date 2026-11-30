@@ -567,9 +567,9 @@ class SchemaResolver:
 
         path_parts = ref[2:].split('/')
 
-        # Currently only support components/schemas references
+        # Currently only support components/schemas/<name> references
         if (
-            len(path_parts) >= 3
+            len(path_parts) == 3
             and path_parts[0] == 'components'
             and path_parts[1] == 'schemas'
         ):

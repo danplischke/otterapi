@@ -24,6 +24,7 @@ from otterapi.codegen.utils import (
     sanitize_identifier,
     sanitize_parameter_field_name,
 )
+from otterapi.exceptions import SchemaReferenceError
 from otterapi.openapi.constants import (
     MediaType,
     base_media_type,
@@ -1240,7 +1241,7 @@ class TypeGenerator(OpenAPIProcessor):
                     resolved, _ = self._resolve_reference(variant)
                     disc_prop = cast('Schema', (resolved.properties or {})[prop])
                     tags.setdefault(id(resolved), {})[prop] = list(disc_prop.enum or [])
-            except (ValueError, KeyError):
+            except (ValueError, KeyError, SchemaReferenceError):
                 continue
         return tags
 
@@ -1690,7 +1691,7 @@ class TypeGenerator(OpenAPIProcessor):
         """
         try:
             resolved, ref_based = self._resolve_reference(ref)
-        except ValueError:
+        except (ValueError, SchemaReferenceError):
             return None
         title = getattr(resolved, 'title', None)
         return sanitize_identifier(title) if title else ref_based
