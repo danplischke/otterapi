@@ -253,3 +253,59 @@ class TestSchemaLoaderLenient:
         assert schema.openapi.startswith('3.')
         warnings = loader.get_upgrade_warnings()
         assert any('bogusOperationKey' in w for w in warnings)
+
+    def test_openapi_30_callbacks_parse_and_upgrade_to_32(self, temp_dir):
+        spec = {
+            'openapi': '3.0.3',
+            'info': {'title': 'Callback API', 'version': '1.0'},
+            'paths': {
+                '/subscribe': {
+                    'post': {
+                        'operationId': 'subscribe',
+                        'callbacks': {
+                            'onEvent': {
+                                '{$request.body#/callbackUrl}': {
+                                    'post': {
+                                        'operationId': 'deliverEvent',
+                                        'responses': {'200': {'description': 'ok'}},
+                                    }
+                                },
+                                'x-internal': True,
+                            }
+                        },
+                        'responses': {'200': {'description': 'ok'}},
+                    }
+                }
+            },
+        }
+        path = self._write(temp_dir, spec)
+        schema = SchemaLoader().load(path)
+        assert schema.paths is not None
+        op = schema.paths.root['/subscribe'].post
+        assert op is not None and op.callbacks is not None
+        cb = op.callbacks['onEvent']
+        assert '{$request.body#/callbackUrl}' in cb.root
+
+    def test_openapi_30_rejects_unknown_keys_in_strict_and_drops_in_lenient(
+        self, temp_dir
+    ):
+        spec = {
+            'openapi': '3.0.3',
+            'info': {'title': 'Strict 3.0', 'version': '1.0', 'bogus30Key': 1},
+            'paths': {
+                '/ping': {
+                    'get': {
+                        'operationId': 'ping',
+                        'responses': {'200': {'description': 'ok'}},
+                    }
+                }
+            },
+        }
+        path = self._write(temp_dir, spec)
+        with pytest.raises(SchemaValidationError):
+            SchemaLoader().load(path)
+
+        loader = SchemaLoader(lenient=True)
+        schema = loader.load(path)
+        assert schema.info.title == 'Strict 3.0'
+        assert any('bogus30Key' in w for w in loader.get_upgrade_warnings())

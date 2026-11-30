@@ -69,6 +69,7 @@ from pydantic import (
 )
 
 # Import OpenAPI 3.0 models for upgrade functionality
+from otterapi.openapi._lenient import LenientRefModel
 from otterapi.openapi.constants import MediaType
 from otterapi.openapi.v3 import OpenAPI, v3 as openapi_v3
 from otterapi.openapi.warnings import WarningCollector
@@ -180,63 +181,10 @@ class BaseModelWithVendorExtensions(BaseModel):
     model_config = ConfigDict(extra='allow', populate_by_name=True)
 
 
-class LenientModelWithVendorExtensions(BaseModel):
-    """Base model that preserves vendor extensions (``x-*``).
-
-    When lenient parsing is requested it also drops other unknown,
-    structurally-invalid fields.
-
-    Some upstream generators (e.g. NSwag) emit malformed Swagger 2.0 with stray
-    keys, such as HTTP status codes placed directly on an operation object. Those
-    keys are neither valid fields nor vendor extensions.
-
-    By default (strict) such keys raise a clear error so genuine mistakes in a
-    spec are surfaced loudly. When validation is called with
-    ``context={'lenient': True}`` (wired to the ``--lenient`` CLI flag / config
-    option) the keys are dropped instead and recorded in
-    ``context['dropped_keys']`` so the loader can warn about them once. Genuine
-    ``x-*`` extensions are always kept for the upgrade step, and declared fields
-    validate as usual.
-    """
+class LenientModelWithVendorExtensions(LenientRefModel):
+    """Swagger 2.0 lenient base: delegates unknown-field handling to :class:`LenientRefModel`."""
 
     model_config = ConfigDict(extra='allow', populate_by_name=True)
-
-    # Subclasses whose *unknown* fields act as a union discriminator (e.g. the
-    # parameter variants, where ``type`` vs ``schema`` distinguishes a query
-    # parameter from a body parameter) set this to ``False`` so they always
-    # raise on unexpected keys. That keeps union resolution correct and avoids
-    # over-reporting fields that a sibling variant legitimately owns.
-    LENIENT_STRIPPABLE: ClassVar[bool] = True
-
-    @model_validator(mode='before')
-    @classmethod
-    def _handle_unknown_fields(cls, data: Any, info: ValidationInfo) -> Any:
-        if not isinstance(data, dict):
-            return data
-        allowed = set(cls.model_fields)
-        allowed.update(
-            field.alias for field in cls.model_fields.values() if field.alias
-        )
-        unknown = [
-            key
-            for key in data
-            if key not in allowed
-            and not (isinstance(key, str) and key.startswith('x-'))
-        ]
-        if not unknown:
-            return data
-
-        context = info.context or {}
-        if context.get('lenient') and cls.LENIENT_STRIPPABLE:
-            dropped = context.get('dropped_keys')
-            if dropped is not None:
-                dropped.update(str(key) for key in unknown)
-            return {key: value for key, value in data.items() if key not in unknown}
-
-        raise ValueError(
-            f'unexpected field(s) on {cls.__name__}: '
-            f'{", ".join(sorted(str(key) for key in unknown))}'
-        )
 
 
 class UnionVariantModel(LenientModelWithVendorExtensions):

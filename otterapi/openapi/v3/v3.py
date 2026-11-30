@@ -13,6 +13,7 @@ from pydantic import (
     PositiveFloat,
     RootModel,
     StringConstraints,
+    model_validator,
 )
 
 from otterapi.openapi._lenient import LenientRefModel
@@ -35,7 +36,7 @@ class Reference(
     pass
 
 
-class Contact(BaseModel):
+class Contact(LenientRefModel):
     model_config = ConfigDict(extra='allow')
 
     name: str | None = None
@@ -43,7 +44,7 @@ class Contact(BaseModel):
     email: EmailStr | None = None
 
 
-class License(BaseModel):
+class License(LenientRefModel):
     model_config = ConfigDict(extra='allow')
 
     name: str
@@ -67,12 +68,12 @@ class Type(Enum):
     string = 'string'
 
 
-class Discriminator(BaseModel):
+class Discriminator(LenientRefModel):
     propertyName: str
     mapping: dict[str, str] | None = None
 
 
-class XML(BaseModel):
+class XML(LenientRefModel):
     model_config = ConfigDict(extra='allow')
 
     name: str | None = None
@@ -95,7 +96,7 @@ class SecurityRequirement(RootModel[dict[str, list[str]]]):
     pass
 
 
-class ExternalDocumentation(BaseModel):
+class ExternalDocumentation(LenientRefModel):
     model_config = ConfigDict(extra='allow')
 
     description: str | None = None
@@ -227,11 +228,22 @@ class AuthorizationCodeOAuthFlow(LenientRefModel):
     scopes: dict[str, str]
 
 
-class Callback(RootModel[dict[Annotated[str, StringConstraints(pattern=r'^x-')], Any]]):
-    pass
+class Callback(RootModel[dict[str, 'PathItem | Reference']]):
+    """Callback object: maps runtime expressions to PathItem objects."""
+
+    @model_validator(mode='before')
+    @classmethod
+    def _drop_extensions(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            return {
+                k: v
+                for k, v in data.items()
+                if not (isinstance(k, str) and k.startswith('x-'))
+            }
+        return data
 
 
-class Info(BaseModel):
+class Info(LenientRefModel):
     model_config = ConfigDict(extra='allow')
 
     title: str
@@ -242,7 +254,7 @@ class Info(BaseModel):
     version: str
 
 
-class Server(BaseModel):
+class Server(LenientRefModel):
     model_config = ConfigDict(extra='allow')
 
     url: str
@@ -250,7 +262,7 @@ class Server(BaseModel):
     variables: dict[str, ServerVariable] | None = None
 
 
-class Schema(BaseModel):
+class Schema(LenientRefModel):
     model_config = ConfigDict(extra='allow', populate_by_name=True)
 
     title: str | None = None
@@ -290,7 +302,7 @@ class Schema(BaseModel):
     xml: XML | None = None
 
 
-class Tag(BaseModel):
+class Tag(LenientRefModel):
     model_config = ConfigDict(extra='allow')
 
     name: str
@@ -337,7 +349,7 @@ class SecurityScheme(
     pass
 
 
-class OpenAPI(BaseModel):
+class OpenAPI(LenientRefModel):
     model_config = ConfigDict(extra='allow')
 
     openapi: Annotated[str, StringConstraints(pattern=r'^3\.0\.\d(-.+)?$')]
@@ -1100,8 +1112,13 @@ class OpenAPI(BaseModel):
         if isinstance(callback_or_ref, Reference):
             return self._convert_reference_to_3_1(callback_or_ref)
 
-        # Callback is a RootModel, just pass through the root
-        return openapi_v3_1.Callback(root=callback_or_ref.root)
+        converted: dict[str, openapi_v3_1.PathItem | openapi_v3_1.Reference] = {}
+        for expr, item_or_ref in callback_or_ref.root.items():
+            if isinstance(item_or_ref, Reference):
+                converted[expr] = self._convert_reference_to_3_1(item_or_ref)
+            else:
+                converted[expr] = self._convert_path_item_to_3_1(item_or_ref, warnings)
+        return openapi_v3_1.Callback(root=converted)
 
     def _convert_paths_to_3_1(
         self, warnings: WarningCollector
@@ -1278,7 +1295,7 @@ class OpenAPI(BaseModel):
         return openapi_v3_1.Responses(root=converted_responses)
 
 
-class Components(BaseModel):
+class Components(LenientRefModel):
     model_config = ConfigDict(extra='allow')
 
     schemas: (
@@ -1346,7 +1363,7 @@ class Components(BaseModel):
     ) = None
 
 
-class Response(BaseModel):
+class Response(LenientRefModel):
     model_config = ConfigDict(extra='allow')
 
     description: str
@@ -1364,7 +1381,7 @@ class MediaType(LenientRefModel):
     encoding: dict[str, Encoding] | None = None
 
 
-class Header(BaseModel):
+class Header(LenientRefModel):
     model_config = ConfigDict(extra='allow', populate_by_name=True)
 
     description: str | None = None
@@ -1389,7 +1406,7 @@ class Paths(RootModel[dict[str, 'PathItem']]):
     pass
 
 
-class PathItem(BaseModel):
+class PathItem(LenientRefModel):
     model_config = ConfigDict(extra='allow', populate_by_name=True)
 
     field_ref: str | None = Field(None, alias='$ref')
@@ -1407,7 +1424,7 @@ class PathItem(BaseModel):
     parameters: list[Parameter | Reference] | None = None
 
 
-class Operation(BaseModel):
+class Operation(LenientRefModel):
     model_config = ConfigDict(extra='allow')
 
     tags: list[str] | None = None
@@ -1433,7 +1450,7 @@ class Responses(RootModel[dict[str, Response | Reference]]):
     pass
 
 
-class Parameter(BaseModel):
+class Parameter(LenientRefModel):
     model_config = ConfigDict(extra='allow', populate_by_name=True)
 
     name: str
@@ -1451,7 +1468,7 @@ class Parameter(BaseModel):
     examples: dict[str, Example | Reference] | None = None
 
 
-class RequestBody(BaseModel):
+class RequestBody(LenientRefModel):
     model_config = ConfigDict(extra='allow')
 
     description: str | None = None
@@ -1470,6 +1487,7 @@ class Encoding(LenientRefModel):
 
 
 Schema.model_rebuild()
+Callback.model_rebuild()
 OpenAPI.model_rebuild()
 Components.model_rebuild()
 Response.model_rebuild()
