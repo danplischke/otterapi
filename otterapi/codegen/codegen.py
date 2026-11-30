@@ -496,9 +496,11 @@ class Codegen(OpenAPIProcessor):
             fn for sink in active_sinks for fn in endpoint_function_defs(sink)
         ]
         owner_of: dict[str, Endpoint] = {}
+        variant_of: dict[str, str] = {}
         sink_imports: dict[str, set[str]] = {}
         for sink in active_sinks:
             owner_of.update(sink.owners)
+            variant_of.update(sink.variants)
             merge_imports(sink_imports, sink.imports.as_dict())
         endpoints_module = self.config.endpoints_file.replace('.py', '')
         # BaseClient.__init__ assigns one attribute per auth scheme; a method
@@ -515,6 +517,7 @@ class Codegen(OpenAPIProcessor):
                 resolver,
                 resource_path_of,
                 owner_of=owner_of,
+                variant_of=variant_of,
                 sink_imports=sink_imports,
                 base_client_name='Client',
                 endpoints_module=endpoints_module,
@@ -528,6 +531,7 @@ class Codegen(OpenAPIProcessor):
                 function_defs,
                 resolver,
                 owner_of=owner_of,
+                variant_of=variant_of,
                 sink_imports=sink_imports,
                 base_client_name='Client',
                 endpoints_module=endpoints_module,
