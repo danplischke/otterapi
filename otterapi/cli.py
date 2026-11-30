@@ -14,6 +14,7 @@ import typer
 import yaml
 from rich.console import Console
 from rich.logging import RichHandler
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.syntax import Syntax
@@ -176,7 +177,7 @@ def _resolve_codegen_config(
     try:
         resolved = get_config(config)
     except FileNotFoundError as e:
-        error_console.print(f'[red]Error:[/red] {e}')
+        error_console.print(f'[red]Error:[/red] {escape(str(e))}')
         error_console.print(
             '\n[dim]Hint: Run [bold]otter init[/bold] to create a configuration file,[/dim]'
         )
@@ -228,12 +229,12 @@ def _generate_document(
         generated_files = codegen.generate()
         progress.update(
             task,
-            description=f'Code generation completed for {document_config.source}!',
+            description=f'Code generation completed for {escape(document_config.source)}!',
         )
 
         console.print('[dim]Generated files:[/dim]')
         for file_path in generated_files:
-            console.print(f'  - {file_path}')
+            console.print(f'  - {escape(str(file_path))}')
 
 
 @app.command()
@@ -311,13 +312,17 @@ def generate(
 
         console.print('\n[green]✓[/green] Code generation completed!')
 
+    except typer.Exit:
+        # Raised after a message was already printed (e.g. --source without
+        # --output); the generic handler below would print "Error: 1".
+        raise
     except OtterAPIError as e:
-        error_console.print(f'[red]Error:[/red] {e.message}')
+        error_console.print(f'[red]Error:[/red] {escape(e.message)}')
         if debug:
             traceback.print_exc()
         raise typer.Exit(1)
     except Exception as e:
-        error_console.print(f'[red]Error:[/red] {str(e)}')
+        error_console.print(f'[red]Error:[/red] {escape(str(e))}')
         if debug:
             traceback.print_exc()
         raise typer.Exit(1)
@@ -437,7 +442,9 @@ def init(
 
     config_path.write_text(content, encoding='utf-8')
 
-    console.print(f'\n[green]✓[/green] Configuration saved to {config_path}')
+    console.print(
+        f'\n[green]✓[/green] Configuration saved to {escape(str(config_path))}'
+    )
     console.print('\n[dim]Preview:[/dim]')
     syntax = Syntax(content, lexer)
     console.print(syntax)
@@ -504,15 +511,17 @@ def _load_schema_for_validation(source: str, progress, task):
         return schema
     except SchemaLoadError as e:
         progress.stop()
-        error_console.print(f'[red]✗ Failed to load schema:[/red] {e.message}')
+        error_console.print(f'[red]✗ Failed to load schema:[/red] {escape(e.message)}')
         raise typer.Exit(1)
     except SchemaValidationError as e:
         progress.stop()
-        error_console.print(f'[red]✗ Schema validation failed:[/red] {e.message}')
+        error_console.print(
+            f'[red]✗ Schema validation failed:[/red] {escape(e.message)}'
+        )
         raise typer.Exit(1)
     except Exception as e:
         progress.stop()
-        error_console.print(f'[red]✗ Error:[/red] {str(e)}')
+        error_console.print(f'[red]✗ Error:[/red] {escape(str(e))}')
         raise typer.Exit(1)
 
 
@@ -520,7 +529,7 @@ def _print_validation_report(
     source: str, info: dict[str, Any], warnings: list[str], verbose: bool
 ) -> None:
     """Print the schema summary table and any operationId warnings."""
-    console.print(f'\n[green]✓[/green] Schema is valid: {source}\n')
+    console.print(f'\n[green]✓[/green] Schema is valid: {escape(source)}\n')
 
     if verbose or info:
         table = Table(title='Schema Information')
@@ -535,7 +544,7 @@ def _print_validation_report(
     if warnings:
         console.print(f'\n[yellow]⚠ {len(warnings)} warning(s):[/yellow]')
         for warning in warnings[:10]:  # Show first 10
-            console.print(f'  - {warning}')
+            console.print(f'  - {escape(warning)}')
         if len(warnings) > 10:
             console.print(f'  ... and {len(warnings) - 10} more')
 
@@ -562,7 +571,7 @@ def validate(
         TextColumn('[progress.description]{task.description}'),
         console=console,
     ) as progress:
-        task = progress.add_task(f'Loading {source}...', total=None)
+        task = progress.add_task(f'Loading {escape(source)}...', total=None)
 
         schema = _load_schema_for_validation(source, progress, task)
 

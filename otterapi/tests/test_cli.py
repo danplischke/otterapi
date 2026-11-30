@@ -61,3 +61,21 @@ class TestCLIVersion:
         assert cmd_res.exit_code == 0
         assert flag_res.output == cmd_res.output
         assert 'otterapi version:' in cmd_res.output
+
+
+class TestCLIErrors:
+    def test_early_exit_prints_only_its_own_message(self):
+        result = runner.invoke(app, ['generate', '-s', 'api.yaml'])
+        assert result.exit_code == 1
+        assert 'Both --source and --output' in result.output
+        assert 'Error: 1' not in result.output
+
+    def test_square_brackets_in_error_text_are_printed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        # Rich would otherwise parse "[tool.otterapi]" as markup and drop it.
+        (tmp_path / 'bad.toml').write_text('foo = 1\n', encoding='utf-8')
+        monkeypatch.chdir(tmp_path)
+        result = runner.invoke(app, ['generate', '-c', 'bad.toml'])
+        assert result.exit_code == 1
+        assert '[tool.otterapi]' in result.output
