@@ -8,7 +8,6 @@ from pydantic import BaseModel
 
 from otterapi.openapi.constants import MediaType
 from otterapi.openapi.v2.v2 import (
-    _WARNING_TEMPLATES,
     XML,
     ApiKeySecurity,
     BasicAuthenticationSecurity,
@@ -38,6 +37,18 @@ from otterapi.openapi.v2.v2 import (
 )
 from otterapi.openapi.v3 import OpenAPI, v3 as openapi_v3
 from otterapi.openapi.warnings import WarningCollector
+
+_WARNING_TEMPLATES: dict[str, str] = {
+    'oauth2_implicit': 'OAuth2 implicit flow restructured for OpenAPI 3.0',
+    'oauth2_password': 'OAuth2 password flow restructured for OpenAPI 3.0',
+    'oauth2_client_credentials': 'OAuth2 application flow converted to clientCredentials for OpenAPI 3.0',
+    'oauth2_authorization_code': 'OAuth2 accessCode flow converted to authorizationCode for OpenAPI 3.0',
+    'collection_format_multi': "collectionFormat 'multi' converted to style=form with explode=true",
+    'collection_format_tsv': "collectionFormat 'tsv' has no direct equivalent in OpenAPI 3.0, using pipeDelimited",
+    'file_upload_consumes': 'File upload parameter requires multipart/form-data content type',
+    'inferred_response': 'Inferred 200 response schema from request body',
+    'body_param_at_path': 'Body parameter found at path level, converting to inline requestBody',
+}
 
 
 class _V2ToV3Upgrader:

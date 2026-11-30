@@ -966,6 +966,19 @@ def _build_parse_response_method(
 
 def _request_method_args() -> ast.arguments:
     """Shared ``(self, method, path, *, params, headers, cookies, ...)`` signature."""
+    kwonlyargs = [
+        _argument('params', _union_expr([_name('dict'), ast.Constant(value=None)])),
+        _argument('headers', _union_expr([_name('dict'), ast.Constant(value=None)])),
+        _argument('cookies', _union_expr([_name('dict'), ast.Constant(value=None)])),
+        _argument('json', _union_expr([_name('Any'), ast.Constant(value=None)])),
+        _argument('data', _union_expr([_name('Any'), ast.Constant(value=None)])),
+        _argument('files', _union_expr([_name('Any'), ast.Constant(value=None)])),
+        _argument('content', _union_expr([_name('Any'), ast.Constant(value=None)])),
+        _argument('timeout', _union_expr([_name('float'), ast.Constant(value=None)])),
+        _argument(
+            'param_styles', _union_expr([_name('dict'), ast.Constant(value=None)])
+        ),
+    ]
     return ast.arguments(
         posonlyargs=[],
         args=[
@@ -973,26 +986,8 @@ def _request_method_args() -> ast.arguments:
             _argument('method', _name('str')),
             _argument('path', _name('str')),
         ],
-        kwonlyargs=[
-            _argument('params', _union_expr([_name('dict'), ast.Constant(value=None)])),
-            _argument(
-                'headers', _union_expr([_name('dict'), ast.Constant(value=None)])
-            ),
-            _argument(
-                'cookies', _union_expr([_name('dict'), ast.Constant(value=None)])
-            ),
-            _argument('json', _union_expr([_name('Any'), ast.Constant(value=None)])),
-            _argument('data', _union_expr([_name('Any'), ast.Constant(value=None)])),
-            _argument('files', _union_expr([_name('Any'), ast.Constant(value=None)])),
-            _argument('content', _union_expr([_name('Any'), ast.Constant(value=None)])),
-            _argument(
-                'timeout', _union_expr([_name('float'), ast.Constant(value=None)])
-            ),
-            _argument(
-                'param_styles', _union_expr([_name('dict'), ast.Constant(value=None)])
-            ),
-        ],
-        kw_defaults=[ast.Constant(value=None)] * 9,
+        kwonlyargs=kwonlyargs,
+        kw_defaults=[ast.Constant(value=None) for _ in kwonlyargs],
         kwarg=None,
         defaults=[],
     )
