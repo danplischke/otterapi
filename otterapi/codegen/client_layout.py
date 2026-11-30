@@ -378,6 +378,39 @@ def _module_imports_and_aliases(
     return stmts, alias_of
 
 
+def _assemble_clients_module(
+    *,
+    imports: Sequence[ast.stmt],
+    base_client_name: str,
+    module_imports: Sequence[ast.stmt],
+    type_checking_block: ast.If | None,
+    sync_class_name: str,
+    async_class_name: str,
+    classes: Sequence[ast.stmt],
+) -> tuple[list[ast.stmt], list[str]]:
+    """Assemble the shared ``_clients.py`` header, imports, ``__all__``, and classes."""
+    body: list[ast.stmt] = [
+        ast.ImportFrom(
+            module='__future__', names=[ast.alias(name='annotations')], level=0
+        ),
+    ]
+    body.extend(imports)
+    # Aliased relative imports the ImportCollector can't express.
+    body.append(
+        ast.ImportFrom(
+            module='client',
+            names=[ast.alias(name=base_client_name, asname='_BaseClient')],
+            level=1,
+        )
+    )
+    body.extend(module_imports)
+    if type_checking_block is not None:
+        body.append(type_checking_block)
+    body.append(_all(sorted([async_class_name, sync_class_name])))
+    body.extend(classes)
+    return body, [sync_class_name, async_class_name]
+
+
 def build_client_module_body(
     function_defs: list[ast.FunctionDef | ast.AsyncFunctionDef],
     resolver: TypeResolver,
@@ -458,28 +491,15 @@ def build_client_module_body(
     sync_class = _class_def(sync_class_name, [_name('_BaseClient')], sync_body)
     async_class = _class_def(async_class_name, [_name('_BaseClient')], async_body)
 
-    body: list[ast.stmt] = [
-        ast.ImportFrom(
-            module='__future__', names=[ast.alias(name='annotations')], level=0
-        ),
-    ]
-    body.extend(imports)
-    # Aliased relative imports the ImportCollector can't express.
-    body.append(
-        ast.ImportFrom(
-            module='client',
-            names=[ast.alias(name=base_client_name, asname='_BaseClient')],
-            level=1,
-        )
+    return _assemble_clients_module(
+        imports=imports,
+        base_client_name=base_client_name,
+        module_imports=module_imports,
+        type_checking_block=type_checking_block,
+        sync_class_name=sync_class_name,
+        async_class_name=async_class_name,
+        classes=[sync_class, async_class],
     )
-    body.extend(module_imports)
-    if type_checking_block is not None:
-        body.append(type_checking_block)
-    body.append(_all(sorted([async_class_name, sync_class_name])))
-    body.append(sync_class)
-    body.append(async_class)
-
-    return body, [sync_class_name, async_class_name]
 
 
 # =============================================================================
@@ -995,25 +1015,12 @@ def build_resource_client_module_body(
 
     imports, type_checking_block = _build_imports(all_methods, resolver, sink_imports)
 
-    module_body: list[ast.stmt] = [
-        ast.ImportFrom(
-            module='__future__', names=[ast.alias(name='annotations')], level=0
-        ),
-    ]
-    module_body.extend(imports)
-    module_body.append(
-        ast.ImportFrom(
-            module='client',
-            names=[ast.alias(name=base_client_name, asname='_BaseClient')],
-            level=1,
-        )
+    return _assemble_clients_module(
+        imports=imports,
+        base_client_name=base_client_name,
+        module_imports=module_imports,
+        type_checking_block=type_checking_block,
+        sync_class_name=sync_class_name,
+        async_class_name=async_class_name,
+        classes=[*resource_classes, sync_client, async_client],
     )
-    module_body.extend(module_imports)
-    if type_checking_block is not None:
-        module_body.append(type_checking_block)
-    module_body.append(_all(sorted([async_class_name, sync_class_name])))
-    module_body.extend(resource_classes)
-    module_body.append(sync_client)
-    module_body.append(async_client)
-
-    return module_body, [sync_class_name, async_class_name]

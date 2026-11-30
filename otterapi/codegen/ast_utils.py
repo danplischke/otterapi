@@ -436,6 +436,10 @@ class ImportCollector:
         """Return a copy of the collected ``{module: {names}}`` mapping."""
         return {module: set(names) for module, names in self._imports.items()}
 
+    def names_for(self, module: str) -> frozenset[str]:
+        """Return the set of names currently imported from ``module``."""
+        return frozenset(self._imports.get(module, ()))
+
     def rebase_relative(self, depth: int) -> None:
         """Re-point single-dot relative imports at a module *depth* levels deep.
 

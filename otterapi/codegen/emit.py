@@ -42,7 +42,8 @@ import ast
 import fnmatch
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack, cast
 
@@ -549,6 +550,16 @@ class EmitSink:
     _current_endpoint: Endpoint | None = None
     _seen: set[str] = field(default_factory=set)
 
+    @contextmanager
+    def for_endpoint(self, endpoint: Endpoint) -> Iterator[None]:
+        """Scope emitted functions to ``endpoint`` so ownership is recorded."""
+        previous = self._current_endpoint
+        self._current_endpoint = endpoint
+        try:
+            yield
+        finally:
+            self._current_endpoint = previous
+
     def add(self, fn: ast.stmt, name: str, imports: dict[str, set[str]]) -> None:
         """Append a generated function; a duplicate name fails generation."""
         if name in self._seen:
@@ -1046,30 +1057,30 @@ def emit_endpoint(ctx: EndpointContext, sink: EmitSink) -> None:
     The DataFrame-before-export vs export-in-between ordering is exactly why this
     is a hand-written orchestrator rather than a flat feature loop.
     """
-    sink._current_endpoint = ctx.endpoint
-    generated_paginated_df = False
-    # The file-level flags are OR-ed *after* each feature call and never used
-    # to short-circuit it: ``flag = flag or emit(...)`` would skip the emit for
-    # every endpoint after the first one that set the flag, silently dropping
-    # the DataFrame / export variants of all but the first list endpoint.
-    if ctx.pag_config is not None:
-        sink.has_pagination = True
-        _CORE.emit(ctx, sink)
-        generated_paginated_df = _DATAFRAME.emit_paginated(ctx, sink)
-        sink.has_dataframe |= generated_paginated_df
-        _EXPORT.emit_paginated(ctx, sink)
-    else:
-        _CORE.emit(ctx, sink)
+    with sink.for_endpoint(ctx.endpoint):
+        generated_paginated_df = False
+        # The file-level flags are OR-ed *after* each feature call and never used
+        # to short-circuit it: ``flag = flag or emit(...)`` would skip the emit for
+        # every endpoint after the first one that set the flag, silently dropping
+        # the DataFrame / export variants of all but the first list endpoint.
+        if ctx.pag_config is not None:
+            sink.has_pagination = True
+            _CORE.emit(ctx, sink)
+            generated_paginated_df = _DATAFRAME.emit_paginated(ctx, sink)
+            sink.has_dataframe |= generated_paginated_df
+            _EXPORT.emit_paginated(ctx, sink)
+        else:
+            _CORE.emit(ctx, sink)
 
-    if not generated_paginated_df:
-        sink.has_dataframe |= _DATAFRAME.emit_standalone(ctx, sink)
+        if not generated_paginated_df:
+            sink.has_dataframe |= _DATAFRAME.emit_standalone(ctx, sink)
 
-    if ctx.pag_config is None:
-        _EXPORT.emit_standalone(ctx, sink)
+        if ctx.pag_config is None:
+            _EXPORT.emit_standalone(ctx, sink)
 
-    # Orthogonal families run generically after the coupled triad.
-    for feature in ADDITIONAL_FEATURES:
-        feature.emit(ctx, sink)
+        # Orthogonal families run generically after the coupled triad.
+        for feature in ADDITIONAL_FEATURES:
+            feature.emit(ctx, sink)
 
 
 def finalize_file_imports(sink: EmitSink, resolver: TypeResolver) -> list[ast.stmt]:
@@ -1126,7 +1137,7 @@ def assemble_module_body(
         models_module = MODELS_MODULE
         if package_depth > 1:
             models_module = '.' * package_depth + MODELS_MODULE.lstrip('.')
-        model_names = sink.imports._imports.get(models_module, set())
+        model_names = set(sink.imports.names_for(models_module))
         if reexport_model_exclude_patterns:
             model_names = {
                 n
