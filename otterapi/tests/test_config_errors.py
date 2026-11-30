@@ -149,3 +149,38 @@ class TestConfigValidationError:
         cfg = get_config(str(path))
         assert cfg.format_output is False
         assert cfg.lenient is True
+
+    def test_bad_env_override_is_attributed_to_its_variable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        good = {'documents': [{'source': 'spec.json', 'output': './out'}]}
+        path = _write(tmp_path, 'otter.yaml', good)
+        monkeypatch.setenv('OTTER_LENIENT', 'maybe')
+        with pytest.raises(ConfigValidationError) as exc:
+            get_config(str(path))
+        assert 'lenient (from OTTER_LENIENT):' in str(exc.value)
+
+    def test_env_only_config_errors_are_config_validation_errors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv('OTTER_SOURCE', 'spec.json')
+        monkeypatch.setenv('OTTER_OUTPUT', './out')
+        monkeypatch.setenv('OTTER_MODELS_FILE', 'models')  # missing .py
+        with pytest.raises(ConfigValidationError) as exc:
+            get_config()
+        assert 'documents.0.models_file (from OTTER_MODELS_FILE):' in str(exc.value)
+
+
+class TestMissingConfigSection:
+    def test_toml_without_section_raises_configuration_error(self, tmp_path: Path):
+        from otterapi.config import MissingConfigSectionError
+        from otterapi.exceptions import ConfigurationError
+
+        path = tmp_path / 'otter.toml'
+        path.write_text('[tool.other]\nx = 1\n', encoding='utf-8')
+        with pytest.raises(MissingConfigSectionError) as exc:
+            get_config(str(path))
+        assert isinstance(exc.value, ConfigurationError)
+        assert isinstance(exc.value, KeyError)  # what load_toml raised before
+        assert str(exc.value) == f"No [tool.otterapi] section found in '{path}'"

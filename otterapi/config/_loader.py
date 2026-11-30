@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -122,7 +123,8 @@ def load_toml(path: str | Path) -> dict:
 
     Raises:
         FileNotFoundError: If the file doesn't exist.
-        KeyError: If the file doesn't contain otterapi configuration.
+        MissingConfigSectionError: If the file has no ``[tool.otterapi]``
+            section (also a ``KeyError``).
     """
     import tomllib
 
@@ -136,7 +138,9 @@ def load_toml(path: str | Path) -> dict:
     # Extract tool.otterapi section
     tools = data.get('tool', {})
     if 'otterapi' not in tools:
-        raise KeyError(f'No [tool.otterapi] section found in {path}')
+        raise MissingConfigSectionError(
+            'No [tool.otterapi] section found', config_path=str(path)
+        )
 
     # Expand environment variables
     return _expand_env_vars_recursive(tools['otterapi'])
@@ -197,16 +201,34 @@ class ConfigValidationError(ConfigurationError, ValueError):
         self.config_path = str(source) if source is not None else None
 
 
+class MissingConfigSectionError(ConfigurationError, KeyError):
+    """Raised when a TOML config file has no ``[tool.otterapi]`` section.
+
+    Also a :class:`KeyError`, which :func:`load_toml` raised before.
+    """
+
+    def __str__(self) -> str:
+        # KeyError.__str__ would repr() the message, wrapping it in quotes.
+        return self.message
+
+
 def _format_pydantic_error(
-    source: str | Path | None, exc: Exception
+    source: str | Path | None,
+    exc: Exception,
+    env_vars: Mapping[str, str] | None = None,
 ) -> ConfigValidationError:
-    """Convert a ``pydantic.ValidationError`` into a friendlier message."""
+    """Convert a ``pydantic.ValidationError`` into a friendlier message.
+
+    ``env_vars`` maps dotted field locations to the ``OTTER_*`` variable they
+    were read from, so a bad environment value is not blamed on the file.
+    """
     from pydantic import ValidationError
 
     if not isinstance(exc, ValidationError):
         # Re-raise non-ValidationError exceptions unchanged.
         raise exc
 
+    env_vars = env_vars or {}
     errors = exc.errors()
     lines: list[str] = []
     where = f' in {source}' if source else ''
@@ -216,41 +238,57 @@ def _format_pydantic_error(
     )
     for err in errors:
         loc = '.'.join(str(part) for part in err.get('loc', ())) or '<root>'
+        if loc in env_vars:
+            loc = f'{loc} (from {env_vars[loc]})'
         msg = err.get('msg', 'invalid')
         err_type = err.get('type', '')
         suffix = f' [type={err_type}]' if err_type else ''
         lines.append(f'  - {loc}: {msg}{suffix}')
     lines.append(
-        'Run `otterapi init` to scaffold a valid config or check '
+        'Run `otter init` to scaffold a valid config or check '
         'https://github.com/danplischke/otterapi for the schema.'
     )
     return ConfigValidationError('\n'.join(lines), source=source, errors=errors)
+
+
+def _env_override_vars() -> dict[str, str]:
+    """Return ``{field: variable}`` for every set top-level ``OTTER_<FIELD>``."""
+    from otterapi.config import CodegenConfig
+
+    return {
+        name: f'OTTER_{name.upper()}'
+        for name in CodegenConfig.model_fields
+        if name != 'documents' and f'OTTER_{name.upper()}' in os.environ
+    }
 
 
 def _apply_env_overrides(data: Any) -> Any:
     """Overlay ``OTTER_<FIELD>`` environment variables onto a file-loaded config dict."""
     if not isinstance(data, dict):
         return data
-    from otterapi.config import CodegenConfig
-
     merged = dict(data)
-    for field_name in CodegenConfig.model_fields:
-        if field_name == 'documents':
-            continue
-        env_key = f'OTTER_{field_name.upper()}'
-        if env_key in os.environ:
-            merged[field_name] = os.environ[env_key]
+    for field_name, env_key in _env_override_vars().items():
+        merged[field_name] = os.environ[env_key]
     return merged
 
 
-def _validate_config(data: dict, source: str | Path | None = None) -> CodegenConfig:
-    """Validate ``data`` into ``CodegenConfig``, applying ``OTTER_`` env overrides."""
+def _validate_config(
+    data: dict,
+    source: str | Path | None = None,
+    env_vars: Mapping[str, str] | None = None,
+) -> CodegenConfig:
+    """Validate ``data`` into ``CodegenConfig``, applying ``OTTER_`` env overrides.
+
+    ``env_vars`` names the environment variables behind values already in
+    ``data`` (the env-only configuration), for error messages.
+    """
     from otterapi.config import CodegenConfig
 
+    origins = {**(env_vars or {}), **_env_override_vars()}
     try:
         return CodegenConfig.model_validate(_apply_env_overrides(data))
     except Exception as exc:
-        raise _format_pydantic_error(source, exc) from exc
+        raise _format_pydantic_error(source, exc, origins) from exc
 
 
 def get_config(path: str | None = None) -> CodegenConfig:
@@ -293,7 +331,7 @@ def get_config(path: str | None = None) -> CodegenConfig:
         try:
             data = load_toml(pyproject_path)
             return _validate_config(data, source=pyproject_path)
-        except KeyError:
+        except MissingConfigSectionError:
             pass  # No otterapi section, continue looking
 
     # Try to build from environment variables
@@ -301,23 +339,21 @@ def get_config(path: str | None = None) -> CodegenConfig:
     env_output = os.environ.get('OTTER_OUTPUT')
 
     if env_source and env_output:
-        from otterapi.config import CodegenConfig, DocumentConfig
-
-        return CodegenConfig(
-            documents=[
-                DocumentConfig(
-                    source=env_source,
-                    output=env_output,
-                    base_url=os.environ.get('OTTER_BASE_URL'),
-                    models_file=os.environ.get(
-                        'OTTER_MODELS_FILE', DEFAULT_MODELS_FILENAME
-                    ),
-                    endpoints_file=os.environ.get(
-                        'OTTER_ENDPOINTS_FILE', DEFAULT_ENDPOINTS_FILENAME
-                    ),
-                )
-            ]
-        )
+        document: dict[str, Any] = {
+            'source': env_source,
+            'output': env_output,
+            'base_url': os.environ.get('OTTER_BASE_URL'),
+            'models_file': os.environ.get('OTTER_MODELS_FILE', DEFAULT_MODELS_FILENAME),
+            'endpoints_file': os.environ.get(
+                'OTTER_ENDPOINTS_FILE', DEFAULT_ENDPOINTS_FILENAME
+            ),
+        }
+        env_vars = {
+            f'documents.0.{key}': f'OTTER_{key.upper()}'
+            for key in document
+            if f'OTTER_{key.upper()}' in os.environ
+        }
+        return _validate_config({'documents': [document]}, env_vars=env_vars)
 
     raise FileNotFoundError(
         'No configuration found. Create an otter.yml file, add [tool.otterapi] '
