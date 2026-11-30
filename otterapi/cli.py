@@ -95,12 +95,12 @@ def _commented_optional_sections() -> str:
 
 def _print_version() -> None:
     """Print the installed OtterAPI version."""
-    try:
-        from otterapi._version import version as ver
+    from otterapi import __version__
 
-        console.print(f'otterapi version: [bold]{ver}[/bold]')
-    except ImportError:
+    if __version__ == 'unknown':
         console.print('otterapi version: [dim]unknown (development)[/dim]')
+    else:
+        console.print(f'otterapi version: [bold]{__version__}[/bold]')
 
 
 def _version_callback(value: bool) -> None:

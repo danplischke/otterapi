@@ -62,6 +62,14 @@ class TestCLIVersion:
         assert flag_res.output == cmd_res.output
         assert 'otterapi version:' in cmd_res.output
 
+    def test_version_comes_from_the_installed_distribution(self):
+        # The build writes no _version.py, so the version must come from the
+        # distribution metadata rather than falling back to "unknown".
+        import otterapi
+
+        assert otterapi.__version__ != 'unknown'
+        assert otterapi.__version__ in runner.invoke(app, ['version']).output
+
 
 class TestCLIErrors:
     def test_early_exit_prints_only_its_own_message(self):

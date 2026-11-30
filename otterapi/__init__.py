@@ -23,6 +23,8 @@ For more information, see the documentation at:
 https://github.com/danplischke/otterapi
 """
 
+from importlib.metadata import PackageNotFoundError, version as _distribution_version
+
 from otterapi.codegen.codegen import Codegen
 from otterapi.codegen.schema import SchemaLoader, SchemaResolver
 from otterapi.codegen.types import TypeGenerator
@@ -71,8 +73,9 @@ __all__ = [
     'UnsupportedFeatureError',
 ]
 
-# Version is dynamically set by setuptools-scm or hatch-vcs
+# The build derives the version from git (uv-dynamic-versioning) and records it
+# only in the distribution metadata; no _version.py is generated.
 try:
-    from otterapi._version import version as __version__
-except ImportError:
+    __version__ = _distribution_version('otterapi')
+except PackageNotFoundError:
     __version__ = 'unknown'
