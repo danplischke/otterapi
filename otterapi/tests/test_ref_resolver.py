@@ -126,6 +126,19 @@ class TestSchemaResolverChainingAndCycles:
                 Reference(**{'$ref': '#/components/schemas/Pet/properties/id'})
             )
 
+    @pytest.mark.parametrize(
+        'ref',
+        [
+            'other.yaml#/components/schemas/Pet',
+            './other.yaml#/components/schemas/Pet',
+            '../shared/pet.json',
+        ],
+    )
+    def test_file_references_get_a_bundling_hint(self, ref):
+        resolver = SchemaResolver(_doc(Components(schemas={})))
+        with pytest.raises(SchemaReferenceError, match='File references are not yet'):
+            resolver.resolve_reference(Reference(**{'$ref': ref}))
+
     def test_type_generator_referenced_type_name_handles_missing_ref(self):
         from otterapi.codegen.types import TypeGenerator
 

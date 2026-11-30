@@ -124,6 +124,7 @@ class SchemaLoader:
         Raises:
             SchemaLoadError: If the schema cannot be loaded from the source.
             SchemaValidationError: If the schema is not valid OpenAPI.
+            SchemaError: If upgrading the schema to OpenAPI 3.2 fails.
         """
         try:
             if self._is_url(source):
@@ -141,9 +142,7 @@ class SchemaLoader:
 
             return self._validate_and_upgrade(content, source)
 
-        except SchemaLoadError:
-            raise
-        except SchemaValidationError:
+        except SchemaError:
             raise
         except Exception as e:
             raise SchemaLoadError(source, cause=e)
@@ -548,10 +547,12 @@ class SchemaResolver:
                 'Consider inlining the referenced schema.',
             )
 
-        if ref.startswith(('./', '../')):
+        # Anything else that isn't a local fragment points at another file
+        # ('other.yaml#/...', './other.yaml#/...', '../x.json').
+        if not ref.startswith('#'):
             raise SchemaReferenceError(
                 ref,
-                'Relative file references are not yet supported. '
+                'File references are not yet supported. '
                 'Consider using a tool to bundle your OpenAPI spec.',
             )
 

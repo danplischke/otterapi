@@ -24,7 +24,15 @@ from otterapi.openapi.v3_1 import v3_1 as openapi_v3_1
 class Reference(
     RootModel[dict[Annotated[str, StringConstraints(pattern=r'^\$ref$')], str]]
 ):
-    pass
+    @model_validator(mode='before')
+    @classmethod
+    def _ignore_siblings(cls, data: Any) -> Any:
+        # OpenAPI 3.0.3: properties added to a Reference Object SHALL be
+        # ignored. Real-world specs often put description/nullable/x-* next to
+        # $ref; without this, both branches of an `X | Reference` union fail.
+        if isinstance(data, dict) and isinstance(data.get('$ref'), str):
+            return {'$ref': data['$ref']}
+        return data
 
 
 class Contact(LenientRefModel):

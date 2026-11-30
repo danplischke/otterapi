@@ -18,12 +18,13 @@ from __future__ import annotations
 import json
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
 
 from otterapi.codegen.schema import SchemaLoader
-from otterapi.exceptions import SchemaValidationError
+from otterapi.exceptions import SchemaError, SchemaLoadError, SchemaValidationError
 from otterapi.openapi._lenient import LenientRefModel
 from otterapi.openapi.v2 import v2
 from otterapi.openapi.v3 import v3 as v3_0
@@ -309,3 +310,94 @@ class TestSchemaLoaderLenient:
         schema = loader.load(path)
         assert schema.info.title == 'Strict 3.0'
         assert any('bogus30Key' in w for w in loader.get_upgrade_warnings())
+
+    def test_upgrade_failure_is_not_rewrapped_as_load_error(self, temp_dir):
+        spec = {'openapi': '3.1.0', 'info': {'title': 't', 'version': '1'}, 'paths': {}}
+        path = self._write(temp_dir, spec)
+        with patch.object(v3_1.OpenAPI, 'upgrade', side_effect=KeyError('boom')):
+            with pytest.raises(SchemaError) as exc:
+                SchemaLoader().load(path)
+        assert not isinstance(exc.value, SchemaLoadError)
+        assert str(exc.value).startswith('Failed to upgrade schema')
+
+    @pytest.mark.parametrize('lenient', [False, True])
+    def test_openapi_30_ref_siblings_are_ignored(self, temp_dir, lenient):
+        # OAS 3.0.3: properties next to a $ref SHALL be ignored. Real-world specs
+        # put description/nullable/x-* there; they must not reject the document.
+        spec = {
+            'openapi': '3.0.3',
+            'info': {'title': 'Ref siblings', 'version': '1.0'},
+            'paths': {
+                '/pets': {
+                    'get': {
+                        'operationId': 'listPets',
+                        'parameters': [
+                            {'$ref': '#/components/parameters/Limit', 'x-note': 1}
+                        ],
+                        'responses': {
+                            '200': {
+                                'description': 'ok',
+                                'headers': {
+                                    'X-Rate': {
+                                        '$ref': '#/components/headers/Rate',
+                                        'description': 'remaining calls',
+                                    }
+                                },
+                                'content': {
+                                    'application/json': {
+                                        'schema': {'$ref': '#/components/schemas/Owner'}
+                                    }
+                                },
+                            },
+                            '404': {
+                                '$ref': '#/components/responses/NotFound',
+                                'description': 'not here',
+                            },
+                        },
+                    }
+                }
+            },
+            'components': {
+                'schemas': {
+                    'Pet': {'type': 'object'},
+                    'Owner': {
+                        'type': 'object',
+                        'properties': {
+                            'pet': {
+                                '$ref': '#/components/schemas/Pet',
+                                'description': 'the pet',
+                                'nullable': True,
+                                'x-order': 1,
+                            }
+                        },
+                    },
+                },
+                'parameters': {
+                    'Limit': {
+                        'name': 'limit',
+                        'in': 'query',
+                        'schema': {'type': 'integer'},
+                    }
+                },
+                'headers': {'Rate': {'schema': {'type': 'integer'}}},
+                'responses': {'NotFound': {'description': 'missing'}},
+            },
+        }
+        schema = SchemaLoader(lenient=lenient).load(self._write(temp_dir, spec))
+
+        assert schema.components is not None and schema.components.schemas is not None
+        owner = schema.components.schemas['Owner']
+        assert isinstance(owner, v3_2.Schema) and owner.properties is not None
+        pet = owner.properties['pet']
+        assert isinstance(pet, v3_2.Reference)
+        assert pet.ref == '#/components/schemas/Pet'
+
+        assert schema.paths is not None
+        op = schema.paths.root['/pets'].get
+        assert op is not None and op.parameters is not None
+        assert isinstance(op.parameters[0], v3_2.Reference)
+        assert op.responses is not None
+        assert isinstance(op.responses.root['404'], v3_2.Reference)
+        ok = op.responses.root['200']
+        assert isinstance(ok, v3_2.Response) and ok.headers is not None
+        assert isinstance(ok.headers['X-Rate'], v3_2.Reference)

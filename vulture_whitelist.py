@@ -29,6 +29,7 @@ _._compiles
 _.POLARS  # DataFrameLibrary member, looked up by value
 _._validate_client_options
 _._enforce_known_fields
+_._ignore_siblings  # v3.py Reference: drop keys next to $ref (OAS 3.0.3)
 _._identifiers
 _._has_version_group
 
