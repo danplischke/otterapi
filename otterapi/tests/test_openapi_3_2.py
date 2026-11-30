@@ -202,6 +202,55 @@ class TestStrictParsing:
         with pytest.raises(ValidationError, match='must not redefine GET'):
             _parse(_doc('3.2.0', paths={'/a': path_item}))
 
+    def test_boolean_schemas_parse_and_generate(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        spec = _doc(
+            '3.1.0',
+            servers=[{'url': 'https://api.example.com'}],
+            components={
+                'schemas': {
+                    'AllowAny': True,
+                    'RejectAll': False,
+                    'Bag': {
+                        'type': 'object',
+                        'properties': {
+                            'anything': True,
+                            'forbidden': False,
+                            'empty_list': {'type': 'array', 'items': False},
+                            'any_list': {'type': 'array', 'items': True},
+                            'ref_any': {'$ref': '#/components/schemas/AllowAny'},
+                        },
+                    },
+                }
+            },
+            paths={
+                '/bag': {
+                    'get': {
+                        'operationId': 'getBag',
+                        'responses': {
+                            '200': {
+                                'description': 'ok',
+                                'content': {
+                                    'application/json': {
+                                        'schema': {'$ref': '#/components/schemas/Bag'}
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+        )
+        # Strict parsing accepts boolean schemas across properties, items, and components.
+        _parse(spec)
+        with caplog.at_level(logging.WARNING):
+            mod = generate_package(tmp_path, 'bool_schema_pkg', spec)
+        bag = mod.models.Bag(anything={'a': 1}, any_list=[1, 'two'])
+        assert bag.anything == {'a': 1}
+        assert bag.any_list == [1, 'two']
+        assert 'Boolean `false` schema' in caplog.text
+
 
 class TestUpgradeFrom31:
     def test_parsed_objects_carry_over(self):

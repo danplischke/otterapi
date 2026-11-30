@@ -1183,6 +1183,7 @@ class TypeGenerator(OpenAPIProcessor):
         return [
             self._create_object_type(schema=base_schema, base_name=base_name)
             for base_schema in schema.allOf or []
+            if not isinstance(base_schema, bool)
         ]
 
     def _discriminator_is_literal(self, schema: Schema) -> bool:
@@ -1199,6 +1200,8 @@ class TypeGenerator(OpenAPIProcessor):
             return False
         variants = schema.anyOf or schema.oneOf or []
         for variant in variants:
+            if isinstance(variant, bool):
+                return False
             resolved, _ = self._resolve_reference(variant)
             if resolved is None:
                 return False
@@ -1237,6 +1240,8 @@ class TypeGenerator(OpenAPIProcessor):
                 if prop is None or not self._discriminator_is_literal(union):
                     continue
                 for variant in union.oneOf or union.anyOf or []:
+                    if isinstance(variant, bool):
+                        continue
                     resolved, _ = self._resolve_reference(variant)
                     disc_prop = cast('Schema', (resolved.properties or {})[prop])
                     tags.setdefault(id(resolved), {})[prop] = list(disc_prop.enum or [])
@@ -1337,13 +1342,36 @@ class TypeGenerator(OpenAPIProcessor):
                 field_types.append(tag_type)
                 continue
 
+            if isinstance(property_schema, bool):
+                type_ = self._boolean_schema_to_type(
+                    property_schema,
+                    context=f'{base_name}.{property_name}'
+                    if base_name
+                    else property_name,
+                )
+                is_required = property_name in required_fields
+                field = self._create_pydantic_field(
+                    property_name,
+                    Schema(),
+                    type_,
+                    is_required,
+                    False,
+                    taken=taken,
+                    keep=keep,
+                )
+                body.append(field)
+                field_types.append(type_)
+                continue
+
             # Resolve reference to check for nullable
-            resolved_schema = cast('Schema', property_schema)
+            resolved_schema: Any = property_schema
             if hasattr(property_schema, 'ref') and property_schema.ref:
                 resolved_schema, _ = self._resolve_reference(property_schema)
 
             is_nullable = (
-                self._is_nullable(resolved_schema) if resolved_schema else False
+                self._is_nullable(resolved_schema)
+                if isinstance(resolved_schema, Schema)
+                else False
             )
 
             type_ = self.schema_to_type(
@@ -1352,7 +1380,7 @@ class TypeGenerator(OpenAPIProcessor):
             is_required = property_name in required_fields
             field = self._create_pydantic_field(
                 property_name,
-                cast('Schema', property_schema),
+                resolved_schema if isinstance(resolved_schema, Schema) else Schema(),
                 type_,
                 is_required,
                 is_nullable,
@@ -1566,7 +1594,7 @@ class TypeGenerator(OpenAPIProcessor):
         if schema.type != DataType.array:
             raise ValueError('Schema is not an array')
 
-        if not schema.items:
+        if schema.items is None or schema.items is True:
             type_ = Type(
                 reference=None,
                 name=None,
@@ -1695,12 +1723,26 @@ class TypeGenerator(OpenAPIProcessor):
         title = getattr(resolved, 'title', None)
         return sanitize_identifier(title) if title else ref_based
 
+    def _boolean_schema_to_type(self, value: bool, context: str) -> Type:
+        """Map a JSON Schema boolean (`true` / `false`) to a Python type."""
+        if value:
+            return self._make_any_type()
+        logger.warning(
+            'Boolean `false` schema encountered for %s; falling back to Any.',
+            context,
+        )
+        return self._make_any_type()
+
     def schema_to_type(
         self,
-        schema: Schema | Reference,
+        schema: Schema | Reference | bool,
         base_name: str | None = None,
         field_name: str | None = None,
     ) -> Type:
+        if isinstance(schema, bool):
+            return self._boolean_schema_to_type(
+                schema, context=base_name or field_name or '<inline>'
+            )
         if not isinstance(schema, Reference):
             return self._schema_to_type_uncached(schema, base_name, field_name)
 
@@ -1748,6 +1790,10 @@ class TypeGenerator(OpenAPIProcessor):
         field_name: str | None = None,
     ) -> Type:
         schema, schema_name = self._resolve_reference(schema)
+        if isinstance(schema, bool):
+            return self._boolean_schema_to_type(
+                schema, context=schema_name or base_name or field_name or '<inline>'
+            )
 
         # Use schema_name (from $ref) as base_name for nested types if available
         # This ensures enums inside Pet get names like "PetStatus" not "addPetRequestBodyStatus"

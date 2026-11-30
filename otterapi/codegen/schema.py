@@ -555,7 +555,7 @@ class SchemaResolver:
 
         return cast(Schema, schemas[schema_name]), self._sanitize_name(schema_name)
 
-    def get_all_schemas(self) -> dict[str, Schema | Reference]:
+    def get_all_schemas(self) -> dict[str, Schema | Reference | bool]:
         """Get all schemas defined in the components/schemas section.
 
         Returns:
