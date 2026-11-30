@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import keyword
 import os
 import re
 from collections.abc import Mapping
@@ -1153,9 +1154,10 @@ class NamingConfig(BaseModel):
     @classmethod
     def _identifiers(cls, v: dict[str, str]) -> dict[str, str]:
         for key, name in v.items():
-            if not name.isidentifier():
+            if not name.isidentifier() or keyword.iskeyword(name):
                 raise ValueError(
-                    f'naming.overrides[{key!r}] = {name!r} is not a valid identifier'
+                    f'naming.overrides[{key!r}] = {name!r} is not a valid '
+                    'function name (an identifier that is not a Python keyword)'
                 )
         return v
 

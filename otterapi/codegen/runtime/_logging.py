@@ -149,6 +149,22 @@ def _response_body(response: Any, extra: frozenset[str]) -> str:
             return '<unread stream>'
 
 
+def _render_request_body(body: Any, extra: frozenset[str]) -> str:
+    """The logged form of a request body, with secrets redacted.
+
+    A pre-encoded ``str`` / ``bytes`` body is redacted as JSON when it parses
+    as JSON; anything else opaque is logged by size only, since it could carry
+    secrets no field-level redaction can find.
+    """
+    if isinstance(body, str | bytes | bytearray):
+        try:
+            return _render(redact_body(json.loads(body), extra))
+        except ValueError:  # includes UnicodeDecodeError
+            size = len(body.encode() if isinstance(body, str) else body)
+            return f'<{size} bytes>'
+    return _render(redact_body(body, extra))
+
+
 def log_request(request: Mapping[str, Any], extra: frozenset[str]) -> float:
     """Log an outgoing request at DEBUG; return its start time."""
     if logger.isEnabledFor(logging.DEBUG):
@@ -163,7 +179,7 @@ def log_request(request: Mapping[str, Any], extra: frozenset[str]) -> float:
             redact_url(str(request.get('url', '')), extra),
             f' params={redact_headers(params, extra)}' if params else '',
             redact_headers(request.get('headers'), extra),
-            f' body={_render(redact_body(body, extra))}' if body is not None else '',
+            f' body={_render_request_body(body, extra)}' if body is not None else '',
         )
     return time.perf_counter()
 

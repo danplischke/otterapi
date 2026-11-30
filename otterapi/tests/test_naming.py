@@ -94,6 +94,7 @@ def test_path_pattern_is_validated(pattern: str, message: str) -> None:
         VersioningConfig(path_pattern=pattern)
 
 
-def test_override_must_be_an_identifier() -> None:
-    with pytest.raises(ValueError, match='not a valid identifier'):
-        NamingConfig(overrides={'op': 'not-valid'})
+@pytest.mark.parametrize('name', ['not-valid', 'class', 'from'])
+def test_override_must_be_a_non_keyword_identifier(name: str) -> None:
+    with pytest.raises(ValueError, match='not a valid function name'):
+        NamingConfig(overrides={'op': name})

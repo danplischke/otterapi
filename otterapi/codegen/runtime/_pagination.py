@@ -95,7 +95,7 @@ def _advance_cursor(
     page: Any,
     current: str | None,
     get_next_cursor: Callable[[Any], str | None],
-    get_total: Callable[[Any], int | None] | None,
+    total: int | None,
     fetched: int,
 ) -> str | None:
     """The cursor for the next request, or None to stop.
@@ -105,10 +105,8 @@ def _advance_cursor(
     back the cursor it was just sent -- a server ignoring the cursor would
     otherwise be paged forever.
     """
-    if get_total is not None:
-        total = get_total(page)
-        if total is not None and fetched >= total:
-            return None
+    if total is not None and fetched >= total:
+        return None
     next_cursor = get_next_cursor(page)
     if not next_cursor:
         return None
@@ -224,7 +222,7 @@ class Page(_PageBase[T, E]):
         """Yield this page and every page after it, fetching on demand."""
         page: Page[T, E] | None = self
         count = 0
-        while page is not None:
+        while page is not None and (max_pages is None or count < max_pages):
             yield page
             count += 1
             if max_pages is not None and count >= max_pages:
@@ -245,7 +243,7 @@ class AsyncPage(_PageBase[T, E]):
         """Yield this page and every page after it (``async for``)."""
         page: AsyncPage[T, E] | None = self
         count = 0
-        while page is not None:
+        while page is not None and (max_pages is None or count < max_pages):
             yield page
             count += 1
             if max_pages is not None and count >= max_pages:
@@ -354,16 +352,17 @@ def _cursor_step(
     get_total: Callable[[Any], int | None] | None,
     cursor: str | None,
     fetched_before: int,
-) -> tuple[list[Any], int, str | None]:
-    """``(items, fetched so far, next cursor or None)`` for one cursor page."""
+) -> tuple[list[Any], int | None, int, str | None]:
+    """``(items, total, fetched so far, next cursor or None)`` for one page."""
     items = list(extract_items(data) or [])
+    total = _maybe(get_total, data)
     fetched = fetched_before + len(items)
     following = (
-        _advance_cursor(data, cursor, get_next_cursor, get_total, fetched)
+        _advance_cursor(data, cursor, get_next_cursor, total, fetched)
         if items
         else None
     )
-    return items, fetched, following
+    return items, total, fetched, following
 
 
 def fetch_cursor_page(
@@ -378,7 +377,7 @@ def fetch_cursor_page(
 ) -> Page[T, Any]:
     """Fetch one cursor-paginated page."""
     data = fetch_page(cursor, page_size)
-    items, fetched, following = _cursor_step(
+    items, total, fetched, following = _cursor_step(
         data, extract_items, get_next_cursor, get_total, cursor, _fetched
     )
     fetch_next = None
@@ -396,7 +395,7 @@ def fetch_cursor_page(
     return Page(
         items,
         data,
-        total=_maybe(get_total, data),
+        total=total,
         next_cursor=following,
         fetch_next=fetch_next,
     )
@@ -414,7 +413,7 @@ async def fetch_cursor_page_async(
 ) -> AsyncPage[T, Any]:
     """Async version of :func:`fetch_cursor_page`."""
     data = await fetch_page(cursor, page_size)
-    items, fetched, following = _cursor_step(
+    items, total, fetched, following = _cursor_step(
         data, extract_items, get_next_cursor, get_total, cursor, _fetched
     )
     fetch_next = None
@@ -432,7 +431,7 @@ async def fetch_cursor_page_async(
     return AsyncPage(
         items,
         data,
-        total=_maybe(get_total, data),
+        total=total,
         next_cursor=following,
         fetch_next=fetch_next,
     )
@@ -534,13 +533,20 @@ async def fetch_numbered_page_async(
 # without requesting another page, and ``max_pages`` caps the requests.
 
 
+def _nothing_requested(max_items: int | None, max_pages: int | None) -> bool:
+    """Whether a zero (or negative) cap leaves nothing to fetch."""
+    return (max_items is not None and max_items <= 0) or (
+        max_pages is not None and max_pages <= 0
+    )
+
+
 def _iter_items(
     first_page: Callable[[], Page[T, Any]],
     max_items: int | None,
     progress: bool | str,
     max_pages: int | None = None,
 ) -> Iterator[T]:
-    if max_items is not None and max_items <= 0:
+    if _nothing_requested(max_items, max_pages):
         return
     yielded = 0
     with _progress_context(progress, desc='Fetching') as bar:
@@ -560,7 +566,7 @@ async def _aiter_items(
     progress: bool | str,
     max_pages: int | None = None,
 ) -> AsyncIterator[T]:
-    if max_items is not None and max_items <= 0:
+    if _nothing_requested(max_items, max_pages):
         return
     yielded = 0
     with _progress_context(progress, desc='Fetching') as bar:

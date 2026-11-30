@@ -1538,7 +1538,13 @@ class EndpointFunctionFactory:
             body.append(ast.Return(value=first_page))
             return body
 
-        # _pages: lazily fetch the first page, then follow it.
+        # _pages: lazily fetch the first page, then follow it -- unless a zero
+        # max_pages asks for nothing, which must not cost a request.
+        body.append(
+            ast.parse('if max_pages is not None and max_pages <= 0:\n    return').body[
+                0
+            ]
+        )
         iter_pages = _call(
             func=_attr(first_page, 'iter_pages'),
             keywords=[ast.keyword(arg='max_pages', value=_name('max_pages'))],

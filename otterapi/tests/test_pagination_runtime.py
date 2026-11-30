@@ -52,6 +52,47 @@ def test_max_items_zero_sends_nothing() -> None:
     assert fetch.calls == []
 
 
+def test_max_pages_zero_sends_nothing() -> None:
+    fetch = Offsets()
+    page_fetch = lambda page, per: fetch(page - 1, per)  # noqa: E731
+    assert rt.paginate_page(page_fetch, items, max_pages=0, progress=False) == []
+    assert asyncio.run(_collect_async_page_style(page_fetch)) == []
+    assert fetch.calls == []
+
+
+async def _collect_async_page_style(fetch: Any) -> list[int]:
+    async def afetch(page: int, per: int) -> dict:
+        return fetch(page, per)
+
+    return await rt.paginate_page_async(afetch, items, max_pages=0, progress=False)
+
+
+@pytest.mark.parametrize('max_pages', [0, 1, 2])
+def test_iter_pages_yields_at_most_max_pages(max_pages: int) -> None:
+    fetch = Offsets()
+    first = rt.fetch_offset_page(fetch, items, page_size=5)
+    pages = list(first.iter_pages(max_pages=max_pages))
+    assert len(pages) == max_pages
+    assert len(fetch.calls) == max(max_pages, 1)  # never more than it yields
+
+
+def test_cursor_page_reads_total_once() -> None:
+    reads: list[int] = []
+
+    def get_total(page: dict) -> int:
+        reads.append(1)
+        return 23
+
+    page = rt.fetch_cursor_page(
+        lambda cursor, limit: {'items': ROWS[:5], 'next': '5'},
+        items,
+        lambda p: p['next'],
+        get_total=get_total,
+    )
+    assert page.total == 23 and page.next_cursor == '5'
+    assert len(reads) == 1
+
+
 def test_iterate_is_lazy() -> None:
     fetch = Offsets()
     stream = rt.iterate_offset(fetch, items, page_size=10, progress=False)

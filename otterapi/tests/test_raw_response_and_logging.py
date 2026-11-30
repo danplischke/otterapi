@@ -241,3 +241,26 @@ class TestLogging:
 )
 def test_env_var_name(name: str, expected: str) -> None:
     assert log_env_var_name(name) == expected
+
+
+@pytest.mark.parametrize(
+    ('body', 'logged', 'hidden'),
+    [
+        ('{"user": "ada", "password": "hunter2"}', '"user": "ada"', 'hunter2'),
+        (b'{"client_secret": "xyz"}', '[REDACTED]', 'xyz'),
+        ('user=ada&password=hunter2', '<25 bytes>', 'hunter2'),
+        (b'\xff\xfepassword', '<10 bytes>', 'password'),
+    ],
+)
+def test_pre_encoded_request_bodies_are_redacted(
+    body: str | bytes, logged: str, hidden: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from otterapi.codegen.runtime import _logging
+
+    with caplog.at_level(logging.DEBUG, logger=_logging.logger.name):
+        _logging.log_request(
+            {'method': 'post', 'url': 'https://x.test/', 'data': body}, frozenset()
+        )
+    [record] = caplog.records
+    assert logged in record.getMessage()
+    assert hidden not in record.getMessage()

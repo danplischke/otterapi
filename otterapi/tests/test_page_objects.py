@@ -209,6 +209,14 @@ class TestOffsetPages:
         assert len(pages) == 2
         assert len(server.requests) == 2
 
+    def test_zero_max_pages_sends_no_request(self, fn_pkg: Any) -> None:
+        endpoints, client_cls = fn_pkg
+        server = Server()
+        pages = list(
+            endpoints.list_users_pages(max_pages=0, client=_client(client_cls, server))
+        )
+        assert pages == [] and server.requests == []
+
 
 class TestCursorPages:
     def test_checkpoint_and_resume_from_cursor(self, fn_pkg: Any) -> None:
