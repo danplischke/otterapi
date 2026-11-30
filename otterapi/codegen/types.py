@@ -1834,7 +1834,9 @@ class TypeGenerator(OpenAPIProcessor):
 
             temp_mark.add(name)
 
-            for dep_name in type_.dependencies:
+            # Sorted: iterating the set directly would make the emitted model
+            # order depend on PYTHONHASHSEED.
+            for dep_name in sorted(type_.dependencies):
                 if dep_name in self.types:
                     visit(self.types[dep_name])
 

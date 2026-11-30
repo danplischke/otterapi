@@ -7,6 +7,9 @@ the full code generation pipeline.
 
 import ast
 import json
+import os
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
@@ -784,3 +787,65 @@ class TestEndToEndGeneration:
 
         # Content should be the same (deterministic generation)
         assert first_content == second_content
+
+    def test_model_order_does_not_depend_on_hash_seed(self, temp_output_dir):
+        """String hashing is randomised per process, so generate in subprocesses."""
+        leaves = [f'Leaf{letter}' for letter in 'ABCDEFGH']
+        spec = {
+            'openapi': '3.0.3',
+            'info': {'title': 'Order', 'version': '1'},
+            'servers': [{'url': 'https://order.test'}],
+            # Only models reachable from an operation are generated.
+            'paths': {
+                '/root': {
+                    'get': {
+                        'operationId': 'getRoot',
+                        'responses': {
+                            '200': {
+                                'description': 'ok',
+                                'content': {
+                                    'application/json': {
+                                        'schema': {'$ref': '#/components/schemas/Root'}
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+            'components': {
+                'schemas': {
+                    'Root': {
+                        'type': 'object',
+                        'properties': {
+                            leaf.lower(): {'$ref': f'#/components/schemas/{leaf}'}
+                            for leaf in leaves
+                        },
+                    },
+                    **{
+                        leaf: {
+                            'type': 'object',
+                            'properties': {'id': {'type': 'integer'}},
+                        }
+                        for leaf in leaves
+                    },
+                }
+            },
+        }
+        spec_file = temp_output_dir / 'order.json'
+        spec_file.write_text(json.dumps(spec))
+        script = (
+            'import sys; from pathlib import Path; '
+            'from otterapi.tests.helpers import generate; '
+            'generate(Path(sys.argv[1]), Path(sys.argv[2]))'
+        )
+        models = []
+        for seed in ('1', '2', '3'):
+            out = temp_output_dir / f'seed{seed}'
+            subprocess.run(
+                [sys.executable, '-c', script, str(spec_file), str(out)],
+                env={**os.environ, 'PYTHONHASHSEED': seed},
+                check=True,
+            )
+            models.append((out / 'models.py').read_text())
+        assert models[0] == models[1] == models[2]
