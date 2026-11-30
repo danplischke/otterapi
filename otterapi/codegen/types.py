@@ -1180,11 +1180,18 @@ class TypeGenerator(OpenAPIProcessor):
         self, schema: Schema, base_name: str | None
     ) -> list[Type]:
         """Create object types for each ``allOf`` member to use as model bases."""
-        return [
-            self._create_object_type(schema=base_schema, base_name=base_name)
-            for base_schema in schema.allOf or []
-            if not isinstance(base_schema, bool)
-        ]
+        bases: list[Type] = []
+        for base_schema in schema.allOf or []:
+            if isinstance(base_schema, bool):
+                if not base_schema:
+                    self._boolean_schema_to_type(
+                        base_schema, context=f'{base_name or "<inline>"}.allOf'
+                    )
+                continue
+            bases.append(
+                self._create_object_type(schema=base_schema, base_name=base_name)
+            )
+        return bases
 
     def _discriminator_is_literal(self, schema: Schema) -> bool:
         """Check that every variant pins the discriminator to one enum value.
@@ -1342,30 +1349,9 @@ class TypeGenerator(OpenAPIProcessor):
                 field_types.append(tag_type)
                 continue
 
-            if isinstance(property_schema, bool):
-                type_ = self._boolean_schema_to_type(
-                    property_schema,
-                    context=f'{base_name}.{property_name}'
-                    if base_name
-                    else property_name,
-                )
-                is_required = property_name in required_fields
-                field = self._create_pydantic_field(
-                    property_name,
-                    Schema(),
-                    type_,
-                    is_required,
-                    False,
-                    taken=taken,
-                    keep=keep,
-                )
-                body.append(field)
-                field_types.append(type_)
-                continue
-
             # Resolve reference to check for nullable
             resolved_schema: Any = property_schema
-            if hasattr(property_schema, 'ref') and property_schema.ref:
+            if isinstance(property_schema, Reference):
                 resolved_schema, _ = self._resolve_reference(property_schema)
 
             is_nullable = (
@@ -1375,7 +1361,11 @@ class TypeGenerator(OpenAPIProcessor):
             )
 
             type_ = self.schema_to_type(
-                property_schema, base_name=base_name, field_name=property_name
+                property_schema,
+                base_name=f'{base_name}.{property_name}'
+                if isinstance(property_schema, bool) and base_name
+                else base_name,
+                field_name=property_name,
             )
             is_required = property_name in required_fields
             field = self._create_pydantic_field(
