@@ -137,3 +137,28 @@ class TestSchemaResolverChainingAndCycles:
             )
             is None
         )
+
+    def test_resolves_boolean_schema_directly_and_via_ref(self):
+        from otterapi.codegen.types import TypeGenerator
+        from otterapi.openapi.v3_2.v3_2 import Discriminator
+
+        doc = _doc(
+            Components(
+                schemas={
+                    'AllowAny': True,
+                    'Tagged': Schema(
+                        oneOf=[Reference(**{'$ref': '#/components/schemas/AllowAny'})],
+                        discriminator=Discriminator(propertyName='kind'),
+                    ),
+                }
+            )
+        )
+        resolver = SchemaResolver(doc)
+        assert resolver.resolve_reference(True) == (True, None)
+        assert resolver.resolve_reference(
+            Reference(**{'$ref': '#/components/schemas/AllowAny'})
+        ) == (True, 'AllowAny')
+
+        tg = TypeGenerator(openapi=doc)
+        assert tg._discriminator_is_literal(doc.components.schemas['Tagged']) is False
+        assert tg._collect_discriminator_tags() == {}

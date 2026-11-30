@@ -1040,7 +1040,10 @@ class TypeGenerator(OpenAPIProcessor):
         -- whatever order the properties come in.
         """
         if hasattr(field_schema, 'ref'):
-            field_schema, _ = self._resolve_reference(field_schema)
+            resolved_field, _ = self._resolve_reference(field_schema)
+            field_schema = (
+                resolved_field if isinstance(resolved_field, Schema) else Schema()
+            )
 
         field_keywords = []
 
@@ -1211,7 +1214,7 @@ class TypeGenerator(OpenAPIProcessor):
             if isinstance(variant, bool):
                 return False
             resolved, _ = self._resolve_reference(variant)
-            if resolved is None:
+            if not isinstance(resolved, Schema):
                 return False
             props = resolved.properties or {}
             disc_prop = props.get(prop_name)
@@ -1251,6 +1254,8 @@ class TypeGenerator(OpenAPIProcessor):
                     if isinstance(variant, bool):
                         continue
                     resolved, _ = self._resolve_reference(variant)
+                    if not isinstance(resolved, Schema):
+                        continue
                     disc_prop = cast('Schema', (resolved.properties or {})[prop])
                     tags.setdefault(id(resolved), {})[prop] = list(disc_prop.enum or [])
             except (ValueError, KeyError, SchemaReferenceError):
@@ -1629,30 +1634,34 @@ class TypeGenerator(OpenAPIProcessor):
         name: str | None = None,
         base_name: str | None = None,
     ) -> Type:
-        schema, schema_name = self._resolve_reference(schema)
+        resolved, schema_name = self._resolve_reference(schema)
+        if isinstance(resolved, bool):
+            return self._boolean_schema_to_type(
+                resolved, context=schema_name or name or base_name or '<inline>'
+            )
 
         # Handle additionalProperties for dict-like types
         if (
-            not schema.properties
-            and not schema.allOf
-            and not schema.anyOf
-            and not schema.oneOf
+            not resolved.properties
+            and not resolved.allOf
+            and not resolved.anyOf
+            and not resolved.oneOf
         ):
             # Check for additionalProperties to determine value type
             value_type_ast: ast.expr = ast.Name(id=Any.__name__, ctx=ast.Load())
             value_type_imports: dict[str, set[str]] = {Any.__module__: {Any.__name__}}
 
             if (
-                schema.additionalProperties is not None
-                and schema.additionalProperties is not True
+                resolved.additionalProperties is not None
+                and resolved.additionalProperties is not True
             ):
-                if schema.additionalProperties is False:
+                if resolved.additionalProperties is False:
                     # No additional properties allowed - still generate dict[str, Any]
                     pass
-                elif isinstance(schema.additionalProperties, (Schema, Reference)):
+                elif isinstance(resolved.additionalProperties, (Schema, Reference)):
                     # additionalProperties has a schema - use it for value type
                     additional_type = self.schema_to_type(
-                        schema.additionalProperties, base_name=base_name
+                        resolved.additionalProperties, base_name=base_name
                     )
                     assert additional_type.annotation_ast is not None
                     value_type_ast = additional_type.annotation_ast
@@ -1681,10 +1690,10 @@ class TypeGenerator(OpenAPIProcessor):
             # Track the value-type as a dependency so the topological sort
             # emits it before any model that contains this dict-typed field.
             if (
-                schema.additionalProperties is not None
-                and schema.additionalProperties is not True
-                and schema.additionalProperties is not False
-                and isinstance(schema.additionalProperties, (Schema, Reference))
+                resolved.additionalProperties is not None
+                and resolved.additionalProperties is not True
+                and resolved.additionalProperties is not False
+                and isinstance(resolved.additionalProperties, (Schema, Reference))
             ):
                 # additional_type was built above; re-reference it here.
                 # We do a quick look-up: if a named type was registered, add it.
@@ -1695,7 +1704,7 @@ class TypeGenerator(OpenAPIProcessor):
             return type_
 
         return self._create_pydantic_model(
-            schema, schema_name or name, base_name=base_name
+            resolved, schema_name or name, base_name=base_name
         )
 
     def _referenced_type_name(self, ref: Reference) -> str | None:
@@ -1780,10 +1789,10 @@ class TypeGenerator(OpenAPIProcessor):
         base_name: str | None = None,
         field_name: str | None = None,
     ) -> Type:
-        schema, schema_name = self._resolve_reference(schema)
-        if isinstance(schema, bool):
+        resolved, schema_name = self._resolve_reference(schema)
+        if isinstance(resolved, bool):
             return self._boolean_schema_to_type(
-                schema, context=schema_name or base_name or field_name or '<inline>'
+                resolved, context=schema_name or base_name or field_name or '<inline>'
             )
 
         # Use schema_name (from $ref) as base_name for nested types if available
@@ -1795,7 +1804,7 @@ class TypeGenerator(OpenAPIProcessor):
         # type says would produce a model that accepts forbidden values. Log a
         # warning and fall back to ``Any`` so the payload is still accepted but
         # the looseness is visible.
-        if getattr(schema, 'not_', None) is not None:
+        if getattr(resolved, 'not_', None) is not None:
             logger.warning(
                 'OpenAPI ``not`` schema encountered for %s; falling back to '
                 'Any (Pydantic has no direct equivalent).',
@@ -1803,31 +1812,33 @@ class TypeGenerator(OpenAPIProcessor):
             )
             return self._make_any_type()
 
-        if schema.type == DataType.array:
+        if resolved.type == DataType.array:
             type_ = self._create_array_type(
-                schema=schema, base_name=effective_base_name
+                schema=resolved, base_name=effective_base_name
             )
-        elif self._is_empty_schema(schema):
+        elif self._is_empty_schema(resolved):
             # An empty schema (``{}``) means "any value", not an object. Emit
             # ``Any`` so string/number/null/array elements are accepted; routing
             # it to ``_create_object_type`` would wrongly yield ``dict[str, Any]``.
             type_ = self._make_any_type()
-        elif schema.type == DataType.object or schema.type is None:
+        elif resolved.type == DataType.object or resolved.type is None:
             type_ = self._create_object_type(
-                schema, name=schema_name, base_name=effective_base_name
+                resolved, name=schema_name, base_name=effective_base_name
             )
-        elif isinstance(schema.type, list) and (schema.properties or schema.allOf):
+        elif isinstance(resolved.type, list) and (
+            resolved.properties or resolved.allOf
+        ):
             # OpenAPI 3.0 nullable object schema converted to type array by the
             # spec adapter (e.g. ``nullable: true`` with no explicit ``type``
             # becomes ``type: [null]``).  Treat as object and wrap nullable.
             type_ = self._create_object_type(
-                schema, name=schema_name, base_name=effective_base_name
+                resolved, name=schema_name, base_name=effective_base_name
             )
-            if self._is_nullable(schema):
+            if self._is_nullable(resolved):
                 type_ = self._make_nullable_type(type_)
         else:
             type_ = self._get_primitive_type_ast(
-                schema, base_name=effective_base_name, field_name=field_name
+                resolved, base_name=effective_base_name, field_name=field_name
             )
 
         return type_

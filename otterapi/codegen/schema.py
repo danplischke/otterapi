@@ -398,27 +398,29 @@ class SchemaResolver:
             openapi: The OpenAPI document to resolve references from.
         """
         self.openapi = openapi
-        self._cache: dict[str, tuple[Schema, str | None]] = {}
+        self._cache: dict[str, tuple[Schema | bool, str | None]] = {}
 
     def resolve_reference(
-        self, reference: Reference | Schema
-    ) -> tuple[Schema, str | None]:
+        self, reference: Reference | Schema | bool
+    ) -> tuple[Schema | bool, str | None]:
         """Resolve a $ref reference to its schema and name.
 
-        If the input is already a Schema (not a Reference), it is returned as-is
-        with its title as the name (if available).  Chained ``$ref``s are
+        If the input is already a Schema (or boolean schema), it is returned
+        as-is with its title as the name (if available).  Chained ``$ref``s are
         followed with cycle detection.
 
         Args:
-            reference: A Reference or Schema object to resolve.
+            reference: A Reference, Schema, or boolean schema to resolve.
 
         Returns:
-            Tuple of (resolved Schema, schema name).
+            Tuple of (resolved Schema or bool, schema name).
 
         Raises:
             SchemaReferenceError: If the reference cannot be resolved or forms
                                   a cycle.
         """
+        if isinstance(reference, bool):
+            return reference, None
         if isinstance(reference, Schema):
             name = (
                 reference.title
@@ -433,7 +435,7 @@ class SchemaResolver:
             return self._cache[ref_str]
 
         seen: set[str] = set()
-        current: Reference | Schema = reference
+        current: Reference | Schema | bool = reference
         first_name: str | None = None
         while isinstance(current, Reference):
             if current.ref in seen:
@@ -519,7 +521,9 @@ class SchemaResolver:
             self.resolve_component(body_or_ref, 'requestBodies'),
         )
 
-    def _resolve_ref_string(self, ref: str) -> tuple[Schema | Reference, str | None]:
+    def _resolve_ref_string(
+        self, ref: str
+    ) -> tuple[Schema | Reference | bool, str | None]:
         """Resolve a $ref string to its schema.
 
         Args:
@@ -555,7 +559,7 @@ class SchemaResolver:
 
     def _resolve_local_reference(
         self, ref: str
-    ) -> tuple[Schema | Reference, str | None]:
+    ) -> tuple[Schema | Reference | bool, str | None]:
         """Resolve a local JSON Pointer reference.
 
         Args:
@@ -612,7 +616,7 @@ class SchemaResolver:
 
     def _get_component_schema(
         self, schema_name: str, ref: str
-    ) -> tuple[Schema | Reference, str | None]:
+    ) -> tuple[Schema | Reference | bool, str | None]:
         """Get a schema from the components/schemas section.
 
         Args:
@@ -648,9 +652,7 @@ class SchemaResolver:
                 f"Schema '{schema_name}' not found. Available schemas: {available}",
             )
 
-        return cast(Schema | Reference, schemas[schema_name]), self._sanitize_name(
-            schema_name
-        )
+        return schemas[schema_name], self._sanitize_name(schema_name)
 
     def get_all_schemas(self) -> dict[str, Schema | Reference | bool]:
         """Get all schemas defined in the components/schemas section.

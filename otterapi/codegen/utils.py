@@ -431,8 +431,10 @@ class OpenAPIProcessor:
         return resolver
 
     def _resolve_reference(
-        self, reference: Reference | Schema
-    ) -> tuple[Schema, str | None]:
+        self, reference: Reference | Schema | bool
+    ) -> tuple[Schema | bool, str | None]:
+        if isinstance(reference, bool):
+            return reference, None
         if isinstance(reference, Schema):
             name = (
                 reference.title
