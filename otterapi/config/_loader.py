@@ -224,8 +224,10 @@ def _format_pydantic_error(
     return ConfigValidationError('\n'.join(lines), source=source, errors=errors)
 
 
-def _apply_env_overrides(data: dict[str, Any]) -> dict[str, Any]:
+def _apply_env_overrides(data: Any) -> Any:
     """Overlay ``OTTER_<FIELD>`` environment variables onto a file-loaded config dict."""
+    if not isinstance(data, dict):
+        return data
     from otterapi.config import CodegenConfig
 
     merged = dict(data)
