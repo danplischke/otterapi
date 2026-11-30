@@ -287,6 +287,7 @@ def generate_base_client_class(
             '._retry': {'_backoff_sleep', '_backoff_sleep_async'},
             '._logging': {'log_request', 'log_response'},
             '._serialization': {
+                'attach_cookies',
                 'serialize_cookies',
                 'serialize_headers',
                 'serialize_query_params',
@@ -301,6 +302,7 @@ def generate_base_client_class(
             '._retry': {'_backoff_sleep', '_backoff_sleep_async'},
             '._logging': {'log_request', 'log_response'},
             '._serialization': {
+                'attach_cookies',
                 'serialize_cookies',
                 'serialize_headers',
                 'serialize_query_params',
@@ -758,9 +760,11 @@ def _build_before_request_method() -> ast.FunctionDef:
         including retries.
 
         The ``request`` mapping holds the keyword arguments passed to
-        ``httpx2.Client.request`` / ``httpx2.AsyncClient.request``:
+        ``httpx2.Client.build_request`` / ``httpx2.AsyncClient.build_request``:
         ``method``, ``url``, ``params``, ``headers``, ``json``, ``data``,
-        ``files``, ``content`` and ``timeout``.
+        ``files``, ``content`` and ``timeout``, plus ``cookies`` (the
+        operation's cookie parameters, appended to the ``Cookie`` header after
+        the client's cookie jar).
 
         Mutate ``request`` in place and/or return the mapping to use. Returning
         ``None`` keeps the (possibly mutated) original. To override the HTTP
@@ -823,8 +827,9 @@ def _build_async_before_request_method() -> ast.AsyncFunctionDef:
         client itself, reassign ``self._async_client`` here.
 
         The ``request`` mapping holds the keyword arguments passed to
-        ``httpx2.AsyncClient.request``: ``method``, ``url``, ``params``,
-        ``headers``, ``json``, ``data``, ``files``, ``content`` and ``timeout``.
+        ``httpx2.AsyncClient.build_request``: ``method``, ``url``, ``params``,
+        ``headers``, ``json``, ``data``, ``files``, ``content`` and ``timeout``,
+        plus ``cookies`` (the operation's cookie parameters).
 
         Mutate ``request`` in place and/or return the mapping to use. Returning
         ``None`` keeps the (possibly mutated) original.
@@ -1111,10 +1116,13 @@ def _build_wire_format_stmts() -> list[ast.stmt]:
     Generates::
 
         request['params'] = serialize_query_params(request.get('params'), param_styles)
-        request['headers'] = serialize_headers(request.get('headers'))
+        request['headers'] = serialize_headers(request.get('headers'), param_styles)
+        _cookie_header = serialize_cookies(request.pop('cookies', None), param_styles)
 
     These run *after* ``_before_request`` so the hook still sees (and can
-    mutate) plain dicts, while anything it adds is serialized too.
+    mutate) plain dicts, while anything it adds is serialized too. The cookie
+    header is attached to the built request (see ``_build_send_request_stmt``)
+    so httpx still adds the client's cookie-jar cookies.
     """
 
     def _request_item(key: str) -> ast.expr:
@@ -1138,15 +1146,18 @@ def _build_wire_format_stmts() -> list[ast.stmt]:
         _assign(
             _request_item('headers'),
             _call(
+                _name('serialize_headers'),
+                args=[_request_get('headers'), _name('param_styles')],
+            ),
+        ),
+        _assign(
+            _name('_cookie_header'),
+            _call(
                 _name('serialize_cookies'),
                 args=[
                     _call(
                         _attr('request', 'pop'),
                         args=[ast.Constant(value='cookies'), ast.Constant(value=None)],
-                    ),
-                    _call(
-                        _name('serialize_headers'),
-                        args=[_request_get('headers'), _name('param_styles')],
                     ),
                     _name('param_styles'),
                 ],
@@ -1327,26 +1338,36 @@ def _unreachable_retry_raise() -> ast.stmt:
     )
 
 
+def _send_built_request(client_expr: ast.expr) -> ast.expr:
+    """``client.send(attach_cookies(client.build_request(**request), _cookie_header))``.
+
+    Equivalent to ``client.request(**request)``, except that cookie
+    parameters are appended *after* httpx has added the client's cookie-jar
+    cookies; an explicit ``Cookie`` header up front would make httpx skip the
+    jar.
+    """
+    built = _call(
+        _attr(client_expr, 'build_request'),
+        keywords=[ast.keyword(arg=None, value=_name('request'))],
+    )
+    return _call(
+        _attr(client_expr, 'send'),
+        args=[_call(_name('attach_cookies'), args=[built, _name('_cookie_header')])],
+    )
+
+
 def _build_send_request_stmt(*, is_async: bool) -> ast.stmt:
     """Build the sync or async httpx request dispatch statement."""
     if not is_async:
         return _assign(
             _name('response'),
-            _call(
-                _attr(_attr('self', '_sync_client'), 'request'),
-                keywords=[ast.keyword(arg=None, value=_name('request'))],
-            ),
+            _send_built_request(_attr('self', '_sync_client')),
         )
 
     def _async_request_call(client_expr: ast.expr) -> ast.stmt:
         return _assign(
             _name('response'),
-            ast.Await(
-                value=_call(
-                    _attr(client_expr, 'request'),
-                    keywords=[ast.keyword(arg=None, value=_name('request'))],
-                )
-            ),
+            ast.Await(value=_send_built_request(client_expr)),
         )
 
     # Uses self._async_client when the caller provided one (e.g. a MockTransport

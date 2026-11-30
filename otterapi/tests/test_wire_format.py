@@ -15,6 +15,7 @@ Python-mode ``model_dump()`` on request bodies.
 from __future__ import annotations
 
 import ast
+import asyncio
 import datetime
 import json
 from pathlib import Path
@@ -832,6 +833,22 @@ class TestCookieAndContentParameters:
         assert rec2.request is not None
         assert rec2.request.headers.get('cookie') == 'existing=1; session_id=xyz'
 
+        # Cookies in the caller's httpx cookie jar still go out alongside the
+        # cookie parameters (an explicit Cookie header would make httpx skip
+        # the jar), on both the sync and the async path.
+        rec3 = Recorder()
+        jar_client = mod.Client(
+            http_client=httpx2.Client(cookies={'jar': 'J'}, transport=rec3.transport()),
+            async_http_client=httpx2.AsyncClient(
+                cookies={'jar': 'J'}, transport=rec3.transport()
+            ),
+        )
+        mod.get_profile('abc', client=jar_client)
+        assert rec3.request is not None
+        assert rec3.request.headers.get('cookie') == 'jar=J; session_id=abc'
+        asyncio.run(mod.async_get_profile('def', client=jar_client))
+        assert rec3.request.headers.get('cookie') == 'jar=J; session_id=def'
+
     def test_content_based_json_parameters_are_typed_and_serialized(
         self, tmp_path: Path
     ):
@@ -869,6 +886,21 @@ class TestCookieAndContentParameters:
                                 },
                             },
                             {
+                                'name': 'filters',
+                                'in': 'query',
+                                'required': False,
+                                'content': {
+                                    'application/json': {
+                                        'schema': {
+                                            'type': 'array',
+                                            'items': {
+                                                '$ref': '#/components/schemas/Filter'
+                                            },
+                                        }
+                                    }
+                                },
+                            },
+                            {
                                 'name': 'X-Meta',
                                 'in': 'header',
                                 'required': False,
@@ -890,9 +922,12 @@ class TestCookieAndContentParameters:
         rec = Recorder()
         client = rec.bind(mod.Client())
         flt = mod.models.Filter(color='red', min_size=3)
-        mod.list_items(flt, X_Meta=flt, client=client)
+        mod.list_items(
+            flt, filters=[mod.models.Filter(color='blue')], X_Meta=flt, client=client
+        )
         assert rec.request is not None
         assert rec.request.url.params['filter'] == '{"color": "red", "min_size": 3}'
+        assert rec.request.url.params['filters'] == '[{"color": "blue"}]'
         assert rec.request.headers.get('x-meta') == '{"color": "red", "min_size": 3}'
 
     def test_content_based_path_cookie_and_array_header_json_params(
@@ -1000,3 +1035,5 @@ class TestCookieAndContentParameters:
 
         with pytest.raises(ValueError, match='CR/LF'):
             mod.get_me('bad\r\nX-Injected: 1', client=client)
+        with pytest.raises(ValueError, match='control characters'):
+            mod.get_me('bad\x00value', client=client)

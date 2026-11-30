@@ -20,6 +20,7 @@ header, and path -- puts the same bytes on the wire, including the
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from datetime import date, time
 from decimal import Decimal
@@ -31,6 +32,7 @@ from uuid import UUID
 __all__ = [
     'NOTSET',
     'NotSet',
+    'attach_cookies',
     'build_multipart_body',
     'build_request_body',
     'format_path_param',
@@ -38,6 +40,11 @@ __all__ = [
     'serialize_headers',
     'serialize_query_params',
 ]
+
+# Control characters other than HTAB, which RFC 9110 allows in field values.
+# CR/LF would allow header injection; the rest are rejected by h11 at send time
+# as a (retried) transport error, so fail fast with a clear message instead.
+_COOKIE_FORBIDDEN = re.compile(r'[\x00-\x08\x0a-\x1f\x7f]')
 
 
 class NotSet(Enum):
@@ -248,19 +255,17 @@ def serialize_headers(headers: Any, styles: Any = None) -> dict[str, str]:
     return rendered
 
 
-def serialize_cookies(
-    cookies: Any, headers: dict[str, str], styles: Any = None
-) -> dict[str, str]:
-    """Merge cookie parameters into ``headers['Cookie']``.
+def serialize_cookies(cookies: Any, styles: Any = None) -> str | None:
+    """Render cookie parameters as a ``Cookie`` header value.
 
-    httpx deprecates per-request ``cookies=`` kwargs, and an explicit
-    ``Cookie`` header (for example from cookie-based API key auth) would
-    otherwise be ignored when ``cookies=`` is passed.  Appending serialized
-    cookie pairs to ``Cookie`` avoids both issues and preserves any existing
-    cookies on the request.
+    Returns ``None`` when there is nothing to send. The value is appended to
+    the *built* request by :func:`attach_cookies` instead of being passed as
+    per-request ``cookies=`` (deprecated by httpx) or set as an explicit
+    ``Cookie`` header up front, which would make httpx skip the client's
+    cookie jar.
     """
     if not cookies:
-        return headers
+        return None
     styles = styles or {}
     pairs: list[str] = []
     for name, value in cookies.items():
@@ -283,16 +288,28 @@ def serialize_cookies(
                 rendered = ','.join(flat)
             else:
                 rendered = _scalar(value)
-        if '\r' in rendered or '\n' in rendered:
-            raise ValueError(f'Cookie parameter {name!r} must not contain CR/LF')
+        if _COOKIE_FORBIDDEN.search(rendered):
+            raise ValueError(
+                f'Cookie parameter {name!r} must not contain CR/LF or other '
+                'control characters'
+            )
         pairs.append(f'{name}={rendered}')
-    if not pairs:
-        return headers
-    cookie_key = next((k for k in headers if k.lower() == 'cookie'), 'Cookie')
-    existing = headers.get(cookie_key)
-    joined = '; '.join(pairs)
-    headers[cookie_key] = f'{existing}; {joined}' if existing else joined
-    return headers
+    return '; '.join(pairs) if pairs else None
+
+
+def attach_cookies(request: Any, cookie_header: str | None) -> Any:
+    """Append serialized cookie parameters to a built request's ``Cookie`` header.
+
+    Runs after ``client.build_request()``, which has already added the
+    client's cookie-jar cookies (or kept an explicit ``Cookie`` header set via
+    default headers, auth or ``_before_request``), so those are preserved.
+    """
+    if cookie_header:
+        existing = request.headers.get('Cookie')
+        request.headers['Cookie'] = (
+            f'{existing}; {cookie_header}' if existing else cookie_header
+        )
+    return request
 
 
 def build_request_body(
@@ -337,6 +354,10 @@ def _json_default(value: Any) -> Any:
         return value.isoformat()
     if isinstance(value, (Decimal, UUID)):
         return str(value)
+    # Models nested inside a JSON-style parameter, e.g. ``list[Filter]``.
+    mapping = _as_mapping(value)
+    if mapping is not None:
+        return mapping
     raise TypeError(f'{type(value).__name__} is not JSON serializable')
 
 
