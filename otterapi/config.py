@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import keyword
 import os
 import re
 from collections.abc import Mapping
@@ -85,12 +86,6 @@ class EndpointDataFrameConfig(BaseModel):
     """Per-endpoint DataFrame configuration.
 
     Allows overriding the default DataFrame settings for specific endpoints.
-
-    Attributes:
-        enabled: Override whether to generate DataFrame methods for this endpoint.
-        path: JSON path to extract data from response (e.g., "data.users").
-        pandas: Override whether to generate _df method (pandas).
-        polars: Override whether to generate _pl method (polars).
     """
 
     enabled: bool | None = Field(
@@ -122,28 +117,25 @@ class PaginationStyle(StrEnum):
     OFFSET = 'offset'  # Offset/limit based pagination
     CURSOR = 'cursor'  # Cursor-based pagination
     PAGE = 'page'  # Page number based pagination
-    LINK = 'link'  # Link header pagination (RFC 5988)
+
+
+def _pagination_style(value: Any) -> Any:
+    """``PaginationStyle`` for a style name, with a readable error for others."""
+    if not isinstance(value, str):
+        return value
+    try:
+        return PaginationStyle(value.lower())
+    except ValueError:
+        choices = ', '.join(style.value for style in PaginationStyle)
+        raise ValueError(
+            f'unsupported pagination style {value!r}; expected one of {choices}'
+        ) from None
 
 
 class EndpointPaginationConfig(BaseModel):
     """Per-endpoint pagination configuration.
 
     Allows configuring pagination behavior for specific endpoints.
-
-    Attributes:
-        enabled: Override whether to generate pagination methods for this endpoint.
-        style: Pagination style for this endpoint.
-        offset_param: Name of offset parameter (for offset style).
-        limit_param: Name of limit parameter.
-        cursor_param: Name of cursor parameter (for cursor style).
-        page_param: Name of page parameter (for page style).
-        per_page_param: Name of per_page parameter (for page style).
-        data_path: JSON path to items array in response.
-        total_path: JSON path to total count in response.
-        next_cursor_path: JSON path to next cursor in response (for cursor style).
-        total_pages_path: JSON path to total pages in response (for page style).
-        default_page_size: Default page size for this endpoint.
-        max_page_size: Maximum page size for this endpoint.
     """
 
     enabled: bool | None = Field(
@@ -151,7 +143,7 @@ class EndpointPaginationConfig(BaseModel):
         description='Override whether to generate pagination methods.',
     )
 
-    style: PaginationStyle | Literal['offset', 'cursor', 'page', 'link'] | None = Field(
+    style: PaginationStyle | Literal['offset', 'cursor', 'page'] | None = Field(
         default=None,
         description='Pagination style for this endpoint.',
     )
@@ -224,6 +216,40 @@ class EndpointPaginationConfig(BaseModel):
         ),
     )
 
+    cursor_location: Literal['query', 'body'] | None = Field(
+        default=None,
+        description=(
+            'Where to send the position parameter (offset, cursor or page): the '
+            "query string ('query', the default) or a field of the JSON request "
+            "body ('body'), for POST endpoints that page through their body."
+        ),
+    )
+
+    limit_location: Literal['query', 'body'] | None = Field(
+        default=None,
+        description=(
+            'Where to send the page-size parameter. Defaults to cursor_location.'
+        ),
+    )
+
+    next_cursor_from: Literal['response', 'last_item'] | None = Field(
+        default=None,
+        description=(
+            "Where the next cursor comes from (cursor style): 'response' reads "
+            "next_cursor_path from the page (the default); 'last_item' reads "
+            'next_cursor_item_path from the last item on the page, for APIs '
+            "that expect the last row's cursor back as the next 'after'."
+        ),
+    )
+
+    next_cursor_item_path: str | None = Field(
+        default=None,
+        description=(
+            'With next_cursor_from: last_item, the path of the cursor on an item '
+            "(default 'cursor')."
+        ),
+    )
+
     model_config = {'extra': 'forbid'}
 
     @field_validator('style', mode='before')
@@ -232,24 +258,13 @@ class EndpointPaginationConfig(BaseModel):
         """Convert string style to enum."""
         if v is None:
             return None
-        if isinstance(v, str):
-            return PaginationStyle(v.lower())
-        return v
+        return _pagination_style(v)
 
 
 class PaginationConfig(BaseModel):
     """Global pagination configuration.
 
     When enabled, generates pagination methods for configured endpoints.
-
-    Attributes:
-        enabled: Enable pagination method generation.
-        auto_detect: Automatically detect and enable pagination for endpoints
-            that have pagination parameters (offset/limit, cursor, page/per_page).
-        default_style: Default pagination style when not explicitly configured.
-        default_page_size: Default page size for iteration.
-        default_data_path: Default JSON path to items array.
-        endpoints: Per-endpoint pagination configuration.
     """
 
     enabled: bool = Field(
@@ -267,11 +282,9 @@ class PaginationConfig(BaseModel):
         ),
     )
 
-    default_style: PaginationStyle | Literal['offset', 'cursor', 'page', 'link'] = (
-        Field(
-            default=PaginationStyle.OFFSET,
-            description='Default pagination style.',
-        )
+    default_style: PaginationStyle | Literal['offset', 'cursor', 'page'] = Field(
+        default=PaginationStyle.OFFSET,
+        description='Default pagination style when not explicitly configured.',
     )
 
     default_page_size: int = Field(
@@ -286,7 +299,10 @@ class PaginationConfig(BaseModel):
 
     default_total_path: str | None = Field(
         default=None,
-        description='Default JSON path to total count in response.',
+        description=(
+            'Default JSON path to total count in response. Ignored for '
+            'endpoints whose response has no such field.'
+        ),
     )
 
     # Default parameter names
@@ -323,6 +339,15 @@ class PaginationConfig(BaseModel):
         ),
     )
 
+    page_variants: bool = Field(
+        default=True,
+        description=(
+            'Also generate <name>_page (one page object: items, total, next '
+            'cursor/offset/page and the response envelope) and <name>_pages '
+            '(an iterator of page objects) for every paginated endpoint.'
+        ),
+    )
+
     # Per-endpoint configuration
     endpoints: dict[str, EndpointPaginationConfig] = Field(
         default_factory=dict,
@@ -335,9 +360,7 @@ class PaginationConfig(BaseModel):
     @classmethod
     def normalize_default_style(cls, v: Any) -> PaginationStyle:
         """Convert string style to enum."""
-        if isinstance(v, str):
-            return PaginationStyle(v.lower())
-        return v
+        return _pagination_style(v)
 
     def _auto_detect_pagination(
         self, endpoint_parameters: list | None
@@ -398,6 +421,14 @@ class PaginationConfig(BaseModel):
                 if endpoint_config.send_page_size is not None
                 else self.default_send_page_size
             ),
+            cursor_location=endpoint_config.cursor_location or 'query',
+            limit_location=(
+                endpoint_config.limit_location
+                or endpoint_config.cursor_location
+                or 'query'
+            ),
+            next_cursor_from=endpoint_config.next_cursor_from or 'response',
+            next_cursor_item_path=endpoint_config.next_cursor_item_path or 'cursor',
         )
         return True, resolved
 
@@ -480,6 +511,10 @@ class ResolvedPaginationConfig(BaseModel):
     default_page_size: int
     max_page_size: int | None
     send_page_size: bool = True
+    cursor_location: Literal['query', 'body'] = 'query'
+    limit_location: Literal['query', 'body'] = 'query'
+    next_cursor_from: Literal['response', 'last_item'] = 'response'
+    next_cursor_item_path: str = 'cursor'
 
     model_config = {'extra': 'forbid'}
 
@@ -489,14 +524,6 @@ class DataFrameConfig(BaseModel):
 
     When enabled, generates additional endpoint methods that return
     pandas DataFrames (_df suffix) and/or polars DataFrames (_pl suffix).
-
-    Attributes:
-        enabled: Enable DataFrame method generation.
-        pandas: Generate _df methods returning pandas DataFrames.
-        polars: Generate _pl methods returning polars DataFrames.
-        default_path: Default JSON path for extracting list data from responses.
-        include_all: Generate DataFrame methods for all list-returning endpoints.
-        endpoints: Per-endpoint configuration overrides.
     """
 
     enabled: bool = Field(
@@ -603,11 +630,6 @@ class EndpointExportConfig(BaseModel):
     """Per-endpoint file export configuration.
 
     Allows overriding the default export settings for specific endpoints.
-
-    Attributes:
-        enabled: Override whether to generate export helpers for this endpoint.
-        path: JSON path to extract data from response.
-        formats: Override which formats the endpoint should support.
     """
 
     enabled: bool | None = Field(
@@ -636,14 +658,6 @@ class ExportConfig(BaseModel):
     take an iterable of Pydantic models (or dicts) and write them to disk or
     cloud storage via ``UPath``. Parquet support requires ``pyarrow`` which
     is exposed via the ``otterapi[parquet]`` optional extra.
-
-    Attributes:
-        enabled: Enable export helper generation.
-        formats: Default list of formats the generated helpers should support.
-        default_path: Default JSON path for extracting list data from responses.
-        include_all: Generate export helpers for all list-returning endpoints.
-        batch_size: Default batch size used when streaming pages to disk.
-        endpoints: Per-endpoint configuration overrides.
     """
 
     enabled: bool = Field(
@@ -732,10 +746,6 @@ class EndpointResponseUnwrapConfig(BaseModel):
     """Per-endpoint response unwrap configuration.
 
     Allows overriding the default response unwrap settings for specific endpoints.
-
-    Attributes:
-        enabled: Override whether to unwrap response for this endpoint.
-        data_path: JSON path to extract data from response.
     """
 
     enabled: bool | None = Field(
@@ -755,10 +765,6 @@ class EndpointRequestBodyConfig(BaseModel):
     """Per-path request body overrides.
 
     Every field defaults to ``None``, meaning "inherit the document setting".
-
-    Attributes:
-        exclude_unset: Override the document's ``exclude_unset``.
-        flatten: Override the document's ``flatten``.
     """
 
     exclude_unset: bool | None = Field(
@@ -782,26 +788,15 @@ class ResolvedRequestBodyConfig(BaseModel):
 
 
 class RequestBodyConfig(BaseModel):
-    """Configuration for how request bodies are serialized.
-
-    Attributes:
-        exclude_unset: Send only the fields the caller actually set.  With this
-            off, a model's every untouched optional field goes out as an
-            explicit ``null`` -- which some APIs read as "clear this field".
-            Turn it off when an endpoint genuinely needs those nulls, for
-            instance a PUT that replaces a whole resource.
-        flatten: Spread the body model's fields into individual keyword
-            parameters instead of taking one ``body=`` argument.
-        paths: Per-path overrides, keyed by a glob over the URL path.  The
-            longest matching pattern wins, so a specific path beats the
-            wildcard that also covers it.
-    """
+    """Configuration for how request bodies are serialized."""
 
     exclude_unset: bool = Field(
         default=True,
         description=(
             'Send only fields the caller set, rather than an explicit null for '
-            'every untouched optional field.'
+            'every untouched optional field (which some APIs read as "clear '
+            'this field"). Turn it off when an endpoint needs those nulls, e.g. '
+            'a PUT that replaces a whole resource.'
         ),
     )
 
@@ -817,7 +812,8 @@ class RequestBodyConfig(BaseModel):
         default_factory=dict,
         description=(
             'Per-path overrides keyed by a glob over the URL path; the longest '
-            'matching pattern wins.'
+            'matching pattern wins, so a specific path beats the wildcard that '
+            'also covers it.'
         ),
     )
 
@@ -859,34 +855,23 @@ class AuthConfig(BaseModel):
 
     Each supported scheme in the document becomes a keyword-only constructor
     parameter on the generated client, applied automatically to every request.
-
-    Attributes:
-        enabled: Whether to generate credential parameters at all.  Turn this
-            off to keep the previous behaviour of wiring auth by hand in the
-            user-owned ``client.py``.
-        env_prefix: Prefix for the environment variables an omitted credential
-            falls back to, e.g. ``OTTER`` gives ``OTTER_API_KEY`` for a scheme
-            named ``apiKey``.  Set it per document when a project generates
-            more than one client, so their variables do not collide.  An empty
-            string drops the prefix entirely.
-        env_vars: Exact environment variable name per security scheme, keyed by
-            the scheme's name in ``components.securitySchemes``.  Use it when a
-            credential already lives somewhere the prefix rule would never
-            derive -- an existing ``STRIPE_SECRET_KEY``, say.  Takes precedence
-            over ``env_prefix`` for the schemes it names; the rest keep the
-            derived default.
     """
 
     enabled: bool = Field(
         default=True,
-        description='Generate client credential parameters from securitySchemes.',
+        description=(
+            'Generate client credential parameters from securitySchemes. Turn '
+            'this off to wire auth by hand in the user-owned client.py.'
+        ),
     )
 
     env_prefix: str = Field(
         default='OTTER',
         description=(
             'Prefix for the environment variables that supply credentials when '
-            'the constructor argument is omitted.'
+            'the constructor argument is omitted (OTTER gives OTTER_API_KEY for '
+            'a scheme named apiKey). Set it per document when a project '
+            'generates several clients; an empty string drops the prefix.'
         ),
     )
 
@@ -894,8 +879,9 @@ class AuthConfig(BaseModel):
         default_factory=dict,
         description=(
             'Exact environment variable name per security scheme, keyed by the '
-            'scheme name in components.securitySchemes. Overrides env_prefix '
-            'for the schemes it names.'
+            'scheme name in components.securitySchemes, for credentials the '
+            'prefix rule would never derive (an existing STRIPE_SECRET_KEY). '
+            'Overrides env_prefix for the schemes it names.'
         ),
     )
 
@@ -906,11 +892,6 @@ class ResponseUnwrapConfig(BaseModel):
     When enabled, generates endpoint functions that extract and return
     just the data portion of envelope-style responses, making non-paginated
     endpoints consistent with paginated ones.
-
-    Attributes:
-        enabled: Enable response unwrapping.
-        data_path: Default JSON path to extract data from responses.
-        endpoints: Per-endpoint configuration overrides.
     """
 
     enabled: bool = Field(
@@ -958,27 +939,34 @@ class ResponseUnwrapConfig(BaseModel):
         # Use defaults
         return True, self.data_path
 
+    def has_explicit_path(self, endpoint_name: str) -> bool:
+        """Whether ``endpoint_name`` sets its own ``data_path``."""
+        endpoint_config = self.endpoints.get(endpoint_name)
+        return endpoint_config is not None and endpoint_config.data_path is not None
+
 
 class ModuleDefinition(BaseModel):
     """Definition for a single module or module group.
 
     Supports both flat modules (with just paths) and nested module hierarchies.
-
-    Attributes:
-        paths: List of glob patterns to match endpoint paths.
-        modules: Nested submodules (recursive structure).
-        strip_prefix: Prefix to strip from paths in this group.
-        package_prefix: Prefix for generated imports.
-        file_name: Override for the generated file name.
-        description: Module docstring.
     """
 
-    paths: list[str] = Field(default_factory=list)
-    modules: dict[str, ModuleDefinition] = Field(default_factory=dict)
-    strip_prefix: str | None = None
-    package_prefix: str | None = None
-    file_name: str | None = None
-    description: str | None = None
+    paths: list[str] = Field(
+        default_factory=list, description='Glob patterns matching endpoint paths.'
+    )
+    modules: dict[str, ModuleDefinition] = Field(
+        default_factory=dict, description='Nested submodules (recursive).'
+    )
+    strip_prefix: str | None = Field(
+        default=None, description='Prefix to strip from paths in this group.'
+    )
+    package_prefix: str | None = Field(
+        default=None, description='Prefix for generated imports.'
+    )
+    file_name: str | None = Field(
+        default=None, description='Override for the generated file name.'
+    )
+    description: str | None = Field(default=None, description='Module docstring.')
 
     model_config = {'extra': 'forbid'}
 
@@ -995,35 +983,44 @@ ModuleMapValue = ModuleDefinition | list[str] | str | dict
 
 
 class ModuleSplitConfig(BaseModel):
-    """Configuration for splitting endpoints into submodules.
+    """Configuration for splitting endpoints into submodules."""
 
-    Attributes:
-        enabled: Whether module splitting is enabled.
-        strategy: The splitting strategy to use.
-        global_strip_prefixes: Prefixes to strip from all paths before matching.
-        path_depth: Number of path segments to use for path-based strategy.
-        min_endpoints: Minimum endpoints required per module before consolidating.
-        fallback_module: Module name for endpoints that don't match any rule.
-        module_map: Custom mapping of module names to path patterns or definitions.
-        flat_structure: If True, generate flat file structure instead of directories.
-        split_models: Whether to split models per module (advanced).
-        shared_models_module: Module name for shared models when split_models is True.
-    """
-
-    enabled: bool = False
+    enabled: bool = Field(default=False, description='Enable module splitting.')
     strategy: SplitStrategy | Literal['none', 'path', 'tag', 'hybrid', 'custom'] = (
-        SplitStrategy.HYBRID
+        Field(default=SplitStrategy.HYBRID, description='The splitting strategy.')
     )
     global_strip_prefixes: list[str] = Field(
-        default_factory=lambda: ['/api', '/api/v1', '/api/v2', '/api/v3']
+        default_factory=lambda: ['/api', '/api/v1', '/api/v2', '/api/v3'],
+        description='Prefixes stripped from every path before matching.',
     )
-    path_depth: int = Field(default=1, ge=1, le=5)
-    min_endpoints: int = Field(default=2, ge=1)
-    fallback_module: str = 'common'
-    module_map: dict[str, ModuleMapValue] = Field(default_factory=dict)
-    flat_structure: bool = False
-    split_models: bool = False
-    shared_models_module: str = '_models'
+    path_depth: int = Field(
+        default=1,
+        ge=1,
+        le=5,
+        description='Number of path segments the path strategy uses.',
+    )
+    min_endpoints: int = Field(
+        default=2,
+        ge=1,
+        description='Modules with fewer endpoints fold into the fallback module.',
+    )
+    fallback_module: str = Field(
+        default='common', description='Module for endpoints that match no rule.'
+    )
+    module_map: dict[str, ModuleMapValue] = Field(
+        default_factory=dict,
+        description='Module names mapped to path patterns or module definitions.',
+    )
+    flat_structure: bool = Field(
+        default=False, description='Generate flat files instead of directories.'
+    )
+    split_models: bool = Field(
+        default=False, description='Split models per module (advanced).'
+    )
+    shared_models_module: str = Field(
+        default='_models',
+        description='Module for shared models when split_models is on.',
+    )
 
     model_config = {'extra': 'forbid'}
 
@@ -1112,21 +1109,121 @@ def _normalize_module_map(
     }
 
 
-class DocumentConfig(BaseModel):
-    """Configuration for a single OpenAPI document to be processed.
+class NamingRule(BaseModel):
+    """One regex rewrite (``re.sub``) applied to every operation's name."""
 
-    Attributes:
-        source: Path or URL to the OpenAPI document.
-        output: Output directory for the generated code.
-        base_url: Optional base URL override for the API.
-        models_file: Name of the generated models file.
-        models_import_path: Optional import path for models in endpoints.
-        endpoints_file: Name of the generated endpoints file.
-        generate_async: Whether to generate async endpoint functions.
-        generate_sync: Whether to generate sync endpoint functions.
-        client_class_name: Optional name for a generated client class.
-        module_split: Configuration for splitting endpoints into submodules.
+    pattern: str = Field(description='Regular expression to search for.')
+    replace: str = Field(default='', description='Replacement text (re.sub syntax).')
+
+    model_config = {'extra': 'forbid'}
+
+    @field_validator('pattern')
+    @classmethod
+    def _compiles(cls, v: str) -> str:
+        try:
+            re.compile(v)
+        except re.error as exc:
+            raise ValueError(f'invalid regular expression {v!r}: {exc}') from exc
+        return v
+
+
+class NamingConfig(BaseModel):
+    """Rewrite the names of generated endpoint functions.
+
+    ``rules`` run in order on each operation's raw name (its operationId, or
+    the path-derived name with ``function_naming: path``); ``overrides`` then
+    pins individual operations to an exact name. Every generated variant
+    (``_df``, ``_iter``, ``async_*`` ...) derives from the result.
+
+    A rename that makes two operations share a name is an error -- unless
+    ``versioning`` resolves it (the operations differ in path version).
     """
+
+    rules: list[NamingRule] = Field(
+        default_factory=list,
+        description='Regex rewrites applied in order to each operation name.',
+    )
+    overrides: dict[str, str] = Field(
+        default_factory=dict,
+        description='Exact function names keyed by operationId.',
+    )
+
+    model_config = {'extra': 'forbid'}
+
+    @field_validator('overrides')
+    @classmethod
+    def _identifiers(cls, v: dict[str, str]) -> dict[str, str]:
+        for key, name in v.items():
+            if not name.isidentifier() or keyword.iskeyword(name):
+                raise ValueError(
+                    f'naming.overrides[{key!r}] = {name!r} is not a valid '
+                    'function name (an identifier that is not a Python keyword)'
+                )
+        return v
+
+    def apply(self, raw_name: str) -> str:
+        """The name for an operation whose raw name is ``raw_name``."""
+        if raw_name in self.overrides:
+            return self.overrides[raw_name]
+        name = raw_name
+        for rule in self.rules:
+            name = re.sub(rule.pattern, rule.replace, name)
+        return name
+
+
+class VersioningConfig(BaseModel):
+    """Route endpoints that exist in several path versions.
+
+    When two operations end up with the same function name (usually after a
+    ``naming`` rule strips a ``_v2`` suffix) and their paths carry different
+    versions, the newest keeps the plain name in its module and older ones
+    are moved out of the way. An operation that exists in only one version
+    stays where it is.
+
+    ``legacy: submodule`` needs module splitting and ``client_style:
+    functions``; ``suffix`` works with every layout.
+    """
+
+    path_pattern: str = Field(
+        default=r'/v(?P<version>\d+)(?=/|$)',
+        description="Regex with a 'version' group reading the version from a path.",
+    )
+    legacy: Literal['submodule', 'suffix'] = Field(
+        default='submodule',
+        description=(
+            "Where older versions go: 'submodule' (<module>/v<N>.py, same name) "
+            "or 'suffix' (<name>_v<N> in the main module)."
+        ),
+    )
+
+    model_config = {'extra': 'forbid'}
+
+    @field_validator('path_pattern')
+    @classmethod
+    def _has_version_group(cls, v: str) -> str:
+        try:
+            compiled = re.compile(v)
+        except re.error as exc:
+            raise ValueError(f'invalid regular expression {v!r}: {exc}') from exc
+        if 'version' not in compiled.groupindex:
+            raise ValueError(
+                f"versioning.path_pattern {v!r} needs a '(?P<version>...)' group"
+            )
+        return v
+
+    def version_of(self, path: str) -> int | None:
+        """The path's version, or None when it has none."""
+        match = re.search(self.path_pattern, path)
+        if match is None:
+            return None
+        try:
+            return int(match.group('version'))
+        except (TypeError, ValueError):
+            return None
+
+
+class DocumentConfig(BaseModel):
+    """Configuration for a single OpenAPI document to be processed."""
 
     source: str = Field(..., description='Path or URL to the OpenAPI document.')
 
@@ -1232,6 +1329,30 @@ class DocumentConfig(BaseModel):
             'numerically-suffixed duplicates (e.g. ``feed_changes2`` .. '
             '``feed_changes43``) produced by specs that reuse the same '
             'operationId across distinct paths.'
+        ),
+    )
+
+    raw_response: bool = Field(
+        default=False,
+        description=(
+            'Also generate <name>_with_response for every endpoint whose response '
+            'is parsed: it returns a RawResponse with the status code, headers '
+            'and the HTTP response, and parse() returns what <name> would. Class '
+            'clients get the same as <method>_with_response.'
+        ),
+    )
+
+    naming: NamingConfig = Field(
+        default_factory=NamingConfig,
+        description='Regex rules and exact overrides for endpoint function names.',
+    )
+
+    versioning: VersioningConfig | None = Field(
+        default=None,
+        description=(
+            'Route operations that exist in several path versions: the newest '
+            'keeps the plain name, older ones move to a submodule or get a '
+            'version suffix.'
         ),
     )
 
@@ -1363,17 +1484,7 @@ class DocumentConfig(BaseModel):
 
 
 class CodegenConfig(BaseSettings):
-    """Main configuration for OtterAPI code generation.
-
-    Attributes:
-        documents: List of OpenAPI documents to process.
-        generate_endpoints: Whether to generate endpoint functions.
-        format_output: Whether to format generated code with black/ruff.
-        validate_output: Whether to validate generated code syntax.
-        create_py_typed: Whether to create py.typed marker files.
-        lenient: Whether to drop unrecognized, structurally-invalid fields
-            from the input specification instead of failing validation.
-    """
+    """Main configuration for OtterAPI code generation."""
 
     documents: list[DocumentConfig] = Field(
         ..., description='List of OpenAPI documents to process.'
