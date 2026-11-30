@@ -6,10 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from otterapi.codegen.endpoints import (
-    build_standalone_paginated_fn,
-    build_standalone_paginated_iter_fn,
-)
+from otterapi.codegen.endpoints import EndpointFunctionConfig, EndpointFunctionFactory
 from otterapi.codegen.pagination import (
     PaginationMethodConfig,
     endpoint_is_paginated,
@@ -22,6 +19,16 @@ from otterapi.config import (
     PaginationStyle,
     ResolvedPaginationConfig,
 )
+
+
+def build_standalone_paginated_fn(**config):
+    """One paginated endpoint function, built straight from the factory."""
+    config['pagination_style'] = PaginationStyle(config['pagination_style'])
+    return EndpointFunctionFactory(EndpointFunctionConfig(**config)).build()
+
+
+def build_standalone_paginated_iter_fn(**config):
+    return build_standalone_paginated_fn(is_iterator=True, **config)
 
 
 class TestEndpointPaginationConfig:
@@ -506,13 +513,13 @@ class TestPaginatedFunctionGeneration:
             request_body_info=None,
             response_type=None,
             pagination_style='offset',
-            pagination_config={
-                'offset_param': 'offset',
-                'limit_param': 'limit',
-                'data_path': 'users',
-                'total_path': 'total',
-                'default_page_size': 100,
-            },
+            pagination_config=PaginationMethodConfig(
+                offset_param='offset',
+                limit_param='limit',
+                data_path='users',
+                total_path='total',
+                default_page_size=100,
+            ),
             item_type_ast=ast.Name(id='User', ctx=ast.Load()),
             docs='List all users.',
             is_async=False,
@@ -536,13 +543,13 @@ class TestPaginatedFunctionGeneration:
             request_body_info=None,
             response_type=None,
             pagination_style='cursor',
-            pagination_config={
-                'cursor_param': 'after',
-                'limit_param': 'limit',
-                'data_path': 'items',
-                'next_cursor_path': 'meta.next_cursor',
-                'default_page_size': 50,
-            },
+            pagination_config=PaginationMethodConfig(
+                cursor_param='after',
+                limit_param='limit',
+                data_path='items',
+                next_cursor_path='meta.next_cursor',
+                default_page_size=50,
+            ),
             item_type_ast=ast.Name(id='Item', ctx=ast.Load()),
             docs='List all items.',
             is_async=False,
@@ -565,14 +572,14 @@ class TestPaginatedFunctionGeneration:
             request_body_info=None,
             response_type=None,
             pagination_style='cursor',
-            pagination_config={
-                'cursor_param': 'forwardToken',
-                'limit_param': 'limit',
-                'data_path': 'items',
-                'next_cursor_path': 'pagination.nextPage',
-                'default_page_size': 50,
-                'send_page_size': False,
-            },
+            pagination_config=PaginationMethodConfig(
+                cursor_param='forwardToken',
+                limit_param='limit',
+                data_path='items',
+                next_cursor_path='pagination.nextPage',
+                default_page_size=50,
+                send_page_size=False,
+            ),
             item_type_ast=ast.Name(id='Item', ctx=ast.Load()),
             docs='List all items.',
             is_async=False,
@@ -598,14 +605,14 @@ class TestPaginatedFunctionGeneration:
             request_body_info=None,
             response_type=None,
             pagination_style='cursor',
-            pagination_config={
-                'cursor_param': 'forwardToken',
-                'limit_param': 'limit',
-                'data_path': 'items',
-                'next_cursor_path': 'pagination.nextPage',
-                'default_page_size': 50,
-                'send_page_size': True,
-            },
+            pagination_config=PaginationMethodConfig(
+                cursor_param='forwardToken',
+                limit_param='limit',
+                data_path='items',
+                next_cursor_path='pagination.nextPage',
+                default_page_size=50,
+                send_page_size=True,
+            ),
             item_type_ast=ast.Name(id='Item', ctx=ast.Load()),
             docs='List all items.',
             is_async=False,
@@ -627,12 +634,12 @@ class TestPaginatedFunctionGeneration:
             request_body_info=None,
             response_type=None,
             pagination_style='offset',
-            pagination_config={
-                'offset_param': 'offset',
-                'limit_param': 'limit',
-                'data_path': 'users',
-                'default_page_size': 100,
-            },
+            pagination_config=PaginationMethodConfig(
+                offset_param='offset',
+                limit_param='limit',
+                data_path='users',
+                default_page_size=100,
+            ),
             item_type_ast=ast.Name(id='User', ctx=ast.Load()),
             docs='List all users async.',
             is_async=True,
@@ -650,12 +657,12 @@ class TestPaginatedFunctionGeneration:
             request_body_info=None,
             response_type=None,
             pagination_style='offset',
-            pagination_config={
-                'offset_param': 'offset',
-                'limit_param': 'limit',
-                'data_path': 'users',
-                'default_page_size': 100,
-            },
+            pagination_config=PaginationMethodConfig(
+                offset_param='offset',
+                limit_param='limit',
+                data_path='users',
+                default_page_size=100,
+            ),
             item_type_ast=ast.Name(id='User', ctx=ast.Load()),
             docs='Iterate over users.',
             is_async=False,
@@ -677,13 +684,13 @@ class TestPaginatedFunctionGeneration:
             request_body_info=None,
             response_type=None,
             pagination_style='cursor',
-            pagination_config={
-                'cursor_param': 'after',
-                'limit_param': 'limit',
-                'data_path': 'users',
-                'next_cursor_path': 'next',
-                'default_page_size': 100,
-            },
+            pagination_config=PaginationMethodConfig(
+                cursor_param='after',
+                limit_param='limit',
+                data_path='users',
+                next_cursor_path='next',
+                default_page_size=100,
+            ),
             item_type_ast=ast.Name(id='User', ctx=ast.Load()),
             docs='Iterate over users async.',
             is_async=True,
@@ -705,12 +712,12 @@ class TestPaginatedFunctionGeneration:
             request_body_info=None,
             response_type=None,
             pagination_style='offset',
-            pagination_config={
-                'offset_param': 'offset',
-                'limit_param': 'limit',
-                'data_path': 'users',
-                'default_page_size': 100,
-            },
+            pagination_config=PaginationMethodConfig(
+                offset_param='offset',
+                limit_param='limit',
+                data_path='users',
+                default_page_size=100,
+            ),
             item_type_ast=None,
             docs='List users.',
             is_async=False,

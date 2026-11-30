@@ -28,9 +28,7 @@ from otterapi.codegen.codegen import Codegen
 from otterapi.codegen.utils import write_mod
 from otterapi.config import DocumentConfig
 from otterapi.exceptions import CodeGenerationError
-
-FIXTURES_ROOT = Path(__file__).parent / 'fixtures' / 'golden'
-
+from otterapi.tests.helpers import GOLDEN
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -381,7 +379,7 @@ _SCENARIOS: list[tuple[str, dict]] = [
 def test_generated_modules_have_no_unused_imports(
     fixture: str, overrides: dict, tmp_path: Path
 ):
-    spec_dir = FIXTURES_ROOT / fixture
+    spec_dir = GOLDEN / fixture
     base: dict = {}
     config_path = spec_dir / 'config.yaml'
     if config_path.is_file():
