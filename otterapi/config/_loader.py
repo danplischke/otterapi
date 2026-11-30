@@ -192,6 +192,9 @@ class ConfigValidationError(ConfigurationError, ValueError):
         self.source = source
         self.errors = errors
         ConfigurationError.__init__(self, message)
+        # Set after __init__: the message already names the file, and passing
+        # config_path to ConfigurationError would append it a second time.
+        self.config_path = str(source) if source is not None else None
 
 
 def _format_pydantic_error(

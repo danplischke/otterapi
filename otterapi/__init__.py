@@ -26,7 +26,12 @@ https://github.com/danplischke/otterapi
 from otterapi.codegen.codegen import Codegen
 from otterapi.codegen.schema import SchemaLoader, SchemaResolver
 from otterapi.codegen.types import TypeGenerator
-from otterapi.config import CodegenConfig, DocumentConfig, get_config
+from otterapi.config import (
+    CodegenConfig,
+    ConfigValidationError,
+    DocumentConfig,
+    get_config,
+)
 from otterapi.exceptions import (
     CodeGenerationError,
     ConfigurationError,
@@ -61,6 +66,7 @@ __all__ = [
     'TypeGenerationError',
     'EndpointGenerationError',
     'ConfigurationError',
+    'ConfigValidationError',
     'OutputError',
     'UnsupportedFeatureError',
 ]

@@ -71,6 +71,7 @@ class TestConfigValidationError:
         with pytest.raises(ConfigValidationError) as exc:
             get_config(str(path))
         assert exc.value.source is not None
+        assert exc.value.config_path == str(path)
         assert isinstance(exc.value.errors, list)
         assert len(exc.value.errors) >= 1
 
