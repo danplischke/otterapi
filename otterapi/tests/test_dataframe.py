@@ -942,28 +942,6 @@ def _make_endpoint_with_response_type(
     """Build a minimal Endpoint whose response_type carries *response_annotation*."""
     from otterapi.codegen.types import Endpoint, Type
 
-    empty_args = ast.arguments(
-        posonlyargs=[],
-        args=[],
-        kwonlyargs=[],
-        kw_defaults=[],
-        defaults=[],
-    )
-    sync_ast = ast.FunctionDef(
-        name=name,
-        args=empty_args,
-        body=[ast.Return(value=ast.Constant(value=None))],
-        decorator_list=[],
-        returns=None,
-    )
-    async_ast = ast.AsyncFunctionDef(
-        name=f'async_{name}',
-        args=empty_args,
-        body=[ast.Return(value=ast.Constant(value=None))],
-        decorator_list=[],
-        returns=None,
-    )
-
     response_type = None
     if response_annotation is not None:
         response_type = Type(
@@ -974,8 +952,6 @@ def _make_endpoint_with_response_type(
         )
 
     return Endpoint(
-        sync_ast=sync_ast,
-        async_ast=async_ast,
         sync_fn_name=name,
         async_fn_name=f'async_{name}',
         method='GET',

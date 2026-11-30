@@ -427,11 +427,7 @@ class RequestBodyInfo:
 
 @dataclasses.dataclass
 class Endpoint:
-    """Represents a generated API endpoint with sync and async functions."""
-
-    # AST nodes
-    sync_ast: ast.FunctionDef
-    async_ast: ast.AsyncFunctionDef
+    """An API operation, ready for the emitters to generate functions from."""
 
     # Function names
     sync_fn_name: str
@@ -452,9 +448,6 @@ class Endpoint:
     response_type: 'Type | None' = None
     response_infos: list['ResponseInfo'] | None = None
 
-    # Imports needed
-    imports: dict[str, set[str]] = dataclasses.field(default_factory=dict)
-
     # Path-version routing (see ``VersioningConfig``): set on an older version
     # of an operation that also exists at a newer path version.
     legacy_version: int | None = None
@@ -467,13 +460,6 @@ class Endpoint:
     def config_name(self) -> str:
         """The name per-endpoint config (pagination, dataframe ...) is keyed by."""
         return self.config_key or self.sync_fn_name
-
-    def add_imports(self, imports: list[dict[str, set[str]]]):
-        for imports_ in imports:
-            for module, names in imports_.items():
-                if module not in self.imports:
-                    self.imports[module] = set()
-                self.imports[module].update(names)
 
 
 def _schema_constraints_to_field_kwargs(schema: 'Schema') -> list[ast.keyword]:
@@ -1884,43 +1870,21 @@ class ModelNameCollector(ast.NodeVisitor):
             self.used_models.add(node.id)
         self.generic_visit(node)
 
-    @classmethod
-    def collect_from_endpoints(
-        cls,
-        endpoints: list['Endpoint'],
-        available_models: set[str],
-    ) -> set[str]:
-        """Collect model names used across multiple endpoints.
-
-        Args:
-            endpoints: List of Endpoint objects to scan.
-            available_models: Set of model names that are available.
-
-        Returns:
-            Set of model names that are actually used in the endpoints.
-        """
-        collector = cls(available_models)
-        for endpoint in endpoints:
-            collector.visit(endpoint.sync_ast)
-            collector.visit(endpoint.async_ast)
-        return collector.used_models
-
 
 def collect_used_model_names(
-    endpoints: list['Endpoint'],
+    nodes: Iterable[ast.AST],
     typegen_types: dict[str, 'Type'],
 ) -> set[str]:
-    """Collect model names that are actually used in endpoint signatures.
+    """Collect model names that the given generated code references.
 
-    Only collects models that have implementations (defined in models.py)
-    and are referenced in endpoint parameters, request bodies, or responses.
+    Only collects models that have implementations (defined in models.py).
 
     Args:
-        endpoints: List of Endpoint objects to check for model usage.
+        nodes: Generated AST nodes, typically the emitted endpoint functions.
         typegen_types: Dictionary mapping type names to Type objects.
 
     Returns:
-        Set of model names actually used in endpoints.
+        Set of model names the nodes reference.
     """
     available_models = {
         type_.name
@@ -1928,4 +1892,7 @@ def collect_used_model_names(
         if type_.name and type_.implementation_ast
     }
 
-    return ModelNameCollector.collect_from_endpoints(endpoints, available_models)
+    collector = ModelNameCollector(available_models)
+    for node in nodes:
+        collector.visit(node)
+    return collector.used_models

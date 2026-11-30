@@ -42,6 +42,7 @@ import ast
 import fnmatch
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack, cast
 
@@ -60,7 +61,6 @@ from otterapi.codegen.endpoints import (
     EndpointFunctionFactory,
     EndpointVariantFields,
     PaginationStyle,
-    build_default_client_code,
     endpoint_supports_with_response,
 )
 from otterapi.codegen.export import (
@@ -376,9 +376,9 @@ class TypeResolver:
             return _name(names[0])
         return ast.Tuple(elts=[_name(n) for n in names], ctx=ast.Load())
 
-    def used_model_names(self, endpoints: list[Endpoint]) -> set[str]:
-        """Model names actually referenced by the given endpoints' signatures."""
-        return collect_used_model_names(endpoints, self._types)
+    def used_model_names(self, nodes: Iterable[ast.AST]) -> set[str]:
+        """Model names actually referenced by the given generated code."""
+        return collect_used_model_names(nodes, self._types)
 
 
 def _warn_if_looks_paginated(
@@ -1083,9 +1083,7 @@ def emit_endpoint(ctx: EndpointContext, sink: EmitSink) -> None:
         feature.emit(ctx, sink)
 
 
-def finalize_file_imports(
-    sink: EmitSink, resolver: TypeResolver, endpoints: list[Endpoint]
-) -> list[ast.stmt]:
+def finalize_file_imports(sink: EmitSink, resolver: TypeResolver) -> list[ast.stmt]:
     """Add file-level imports (Client, models, feature imports) after the loop.
 
     Returns extra top-level statements (e.g. the DataFrame ``TYPE_CHECKING``
@@ -1104,7 +1102,7 @@ def finalize_file_imports(
             }
         }
     )
-    for name in resolver.used_model_names(endpoints):
+    for name in resolver.used_model_names(endpoint_function_defs(sink)):
         sink.imports.add_imports({MODELS_MODULE: {name}})
 
     extra_stmts: list[ast.stmt] = []
@@ -1184,10 +1182,6 @@ def build_endpoint_sink(
     if description:
         sink.body.append(ast.Expr(value=ast.Constant(value=description)))
 
-    client_stmts, client_imports = build_default_client_code()
-    sink.body.extend(client_stmts)
-    sink.imports.add_imports(client_imports)
-
     for endpoint in endpoints:
         ctx = EndpointContext.build(endpoint, config, resolver)
         emit_endpoint(ctx, sink)
@@ -1200,8 +1194,8 @@ def endpoint_function_defs(
 ) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
     """Return only the emitted endpoint function defs from a sink.
 
-    Filters out the client preamble (``_get_client`` etc.) by keeping just the
-    defs whose name was recorded in ``sink.names``.
+    Keeps just the defs whose name was recorded in ``sink.names``, skipping
+    the module docstring and any other non-endpoint statements.
     """
     wanted = set(sink.names)
     return [
@@ -1238,7 +1232,7 @@ def build_endpoints_module_body(
     if sink is None:
         sink = build_endpoint_sink(endpoints, config, resolver, description)
 
-    extra_stmts = finalize_file_imports(sink, resolver, endpoints)
+    extra_stmts = finalize_file_imports(sink, resolver)
     body = assemble_module_body(
         sink,
         extra_stmts,
