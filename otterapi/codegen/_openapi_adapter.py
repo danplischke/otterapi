@@ -88,21 +88,3 @@ class OpenAPIAdapter:
         if components is None or components.schemas is None:
             return {}
         return dict(components.schemas)
-
-    def components_parameter(self, name: str):
-        components = self._doc.components
-        if components is None or components.parameters is None:
-            return None
-        return components.parameters.get(name)
-
-    def components_response(self, name: str):
-        components = self._doc.components
-        if components is None or components.responses is None:
-            return None
-        return components.responses.get(name)
-
-    def components_request_body(self, name: str):
-        components = self._doc.components
-        if components is None or components.requestBodies is None:
-            return None
-        return components.requestBodies.get(name)

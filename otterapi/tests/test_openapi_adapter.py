@@ -91,7 +91,7 @@ class TestComponents:
         schemas = _adapter().components_schemas()
         assert 'Pet' in schemas
 
-    def test_missing_components_return_empty_or_none(self):
+    def test_missing_components_return_empty(self):
         spec = dict(SPEC, components=None)
         universal = TypeAdapter(UniversalOpenAPI).validate_python(spec)
         doc = universal.root
@@ -99,9 +99,6 @@ class TestComponents:
             doc, _ = doc.upgrade()
         adapter = OpenAPIAdapter(doc)
         assert adapter.components_schemas() == {}
-        assert adapter.components_parameter('Anything') is None
-        assert adapter.components_response('Anything') is None
-        assert adapter.components_request_body('Anything') is None
 
 
 class TestEscapeHatch:
