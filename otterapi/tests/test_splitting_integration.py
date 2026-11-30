@@ -5,7 +5,6 @@ through code generation, verifying that the generated code is correct
 and importable.
 """
 
-import ast
 import importlib
 import json
 from pathlib import Path
@@ -27,37 +26,7 @@ def make_endpoint(
     tags: list[str] | None = None,
 ) -> Endpoint:
     """Create a minimal Endpoint for testing."""
-    # Create minimal AST nodes
-    sync_ast = ast.FunctionDef(
-        name=name,
-        args=ast.arguments(
-            posonlyargs=[],
-            args=[],
-            kwonlyargs=[],
-            kw_defaults=[],
-            defaults=[],
-        ),
-        body=[ast.Return(value=ast.Constant(value=None))],
-        decorator_list=[],
-        returns=ast.Constant(value=None),
-    )
-    async_ast = ast.AsyncFunctionDef(
-        name=f'a{name}',
-        args=ast.arguments(
-            posonlyargs=[],
-            args=[],
-            kwonlyargs=[],
-            kw_defaults=[],
-            defaults=[],
-        ),
-        body=[ast.Return(value=ast.Constant(value=None))],
-        decorator_list=[],
-        returns=ast.Constant(value=None),
-    )
-
     return Endpoint(
-        sync_ast=sync_ast,
-        async_ast=async_ast,
         sync_fn_name=name,
         async_fn_name=f'a{name}',
         method=method,

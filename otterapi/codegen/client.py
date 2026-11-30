@@ -601,6 +601,31 @@ def generate_api_error_hierarchy() -> list[ast.stmt]:
     ]
 
 
+_TYPE_ADAPTER_CACHE_SOURCE = """
+_TYPE_ADAPTERS: dict[Any, TypeAdapter[Any]] = {}
+
+
+def _type_adapter(response_type: Any) -> TypeAdapter[Any]:
+    \"\"\"The validator for ``response_type``, built once and then reused.\"\"\"
+    try:
+        return _TYPE_ADAPTERS[response_type]
+    except KeyError:
+        adapter = _TYPE_ADAPTERS[response_type] = TypeAdapter(response_type)
+        return adapter
+    except TypeError:  # unhashable annotation metadata: build it every time
+        return TypeAdapter(response_type)
+"""
+
+
+def generate_type_adapter_cache() -> list[ast.stmt]:
+    """Emit the module-level ``TypeAdapter`` cache used by ``_parse_response``.
+
+    Building an adapter compiles a pydantic validator, which costs far more
+    than validating a typical response, so each response type is built once.
+    """
+    return ast.parse(_TYPE_ADAPTER_CACHE_SOURCE).body
+
+
 def generate_base_client_class(
     class_name: str,
     default_base_url: str,
@@ -1233,14 +1258,12 @@ def _build_parse_response_method(
         defaults=[],
     )
 
-    # Common statements: parse JSON, validate with TypeAdapter, call hook
+    # Common statements: validate the raw JSON bytes with a cached adapter,
+    # then call the hook.
     common: list[ast.stmt] = [
-        # data = response.json()
-        _assign(
-            _name('data'),
-            _call(func=_attr('response', 'json')),
-        ),
-        # validated: Any = TypeAdapter(response_type).validate_python(data)
+        # validated: Any = _type_adapter(response_type).validate_json(
+        #     response.content
+        # )
         #
         # Annotated because ``response_type`` is only known at runtime, so
         # pydantic's mypy plugin cannot infer what the adapter produces and
@@ -1251,12 +1274,12 @@ def _build_parse_response_method(
             _call(
                 func=_attr(
                     _call(
-                        func=_name('TypeAdapter'),
+                        func=_name('_type_adapter'),
                         args=[_name('response_type')],
                     ),
-                    'validate_python',
+                    'validate_json',
                 ),
-                args=[_name('data')],
+                args=[_attr('response', 'content')],
             ),
         ),
         # self._validate_response(response, validated)

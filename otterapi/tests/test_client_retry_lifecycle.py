@@ -10,7 +10,7 @@ import asyncio
 from inspect import signature
 from pathlib import Path
 from types import TracebackType
-from typing import get_type_hints
+from typing import Annotated, get_type_hints
 from unittest.mock import patch
 
 import httpx2
@@ -316,3 +316,28 @@ class TestBeforeRequestHook:
             with patch.object(retry_pkg._client, '_backoff_sleep_async'):
                 await retry_pkg.async_list_users(client=client)
         assert hook_calls == 3
+
+
+class TestResponseParsing:
+    def test_adapter_is_built_once_per_response_type(self, retry_pkg):
+        transport = httpx2.MockTransport(lambda r: httpx2.Response(200, json=[]))
+        client = retry_pkg.Client(http_client=httpx2.Client(transport=transport))
+        retry_pkg._client._TYPE_ADAPTERS.clear()
+        with patch.object(
+            retry_pkg._client, 'TypeAdapter', wraps=retry_pkg._client.TypeAdapter
+        ) as built:
+            retry_pkg.list_users(client=client)
+            retry_pkg.list_users(client=client)
+        assert built.call_count == 1
+
+    def test_unhashable_response_type_is_still_validated(self, retry_pkg):
+        unhashable = Annotated[int, {'not': 'hashable'}]
+        assert retry_pkg._client._type_adapter(unhashable).validate_json('3') == 3
+
+    def test_non_json_body_raises_value_error(self, retry_pkg):
+        transport = httpx2.MockTransport(
+            lambda r: httpx2.Response(200, content=b'<html>')
+        )
+        client = retry_pkg.Client(http_client=httpx2.Client(transport=transport))
+        with pytest.raises(ValueError):
+            retry_pkg.list_users(client=client)

@@ -10,8 +10,11 @@ Each case compiled and imported but generated the wrong thing, silently:
 4. Which field names count as reserved depended on the installed pydantic.
 5. String enums are ``StrEnum`` now that 3.11 is the oldest target; values
    YAML read as booleans must not break them.
+6. A deprecated operation's ``.. deprecated::`` notice never reached the
+   generated function's docstring.
 """
 
+import inspect
 from enum import StrEnum
 from pathlib import Path
 
@@ -199,3 +202,23 @@ class TestStringEnums:
         assert str(pkg.models.A().mode) == 'AUTO'
         level = pkg.models.A.model_validate({'level': 2}).level
         assert not isinstance(level, str) and level.value == 2
+
+
+def test_deprecated_operation_is_marked_in_the_docstring(tmp_path: Path) -> None:
+    paths = {
+        '/a': {
+            'get': {
+                'operationId': 'get_a',
+                'description': 'Fetch an A.',
+                'deprecated': True,
+                'responses': {'204': {'description': 'gone'}},
+            }
+        }
+    }
+    pkg = generate_package(
+        tmp_path, 'deprecated_op', _spec({}, paths), base_url='https://x.test'
+    )
+    for fn in (pkg.get_a, pkg.async_get_a):
+        doc = inspect.cleandoc(fn.__doc__)
+        assert doc.startswith('Fetch an A.')
+        assert '.. deprecated::' in doc

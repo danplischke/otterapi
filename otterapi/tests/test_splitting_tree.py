@@ -4,8 +4,6 @@ This module tests the ModuleTree dataclass and ModuleTreeBuilder class
 used for organizing endpoints into a hierarchical structure.
 """
 
-import ast
-
 from otterapi.codegen.splitting import (
     ModuleTree,
     ModuleTreeBuilder,
@@ -22,35 +20,7 @@ def make_endpoint(
     tags: list[str] | None = None,
 ) -> Endpoint:
     """Create a minimal Endpoint for testing."""
-    # Create minimal AST nodes
-    sync_ast = ast.FunctionDef(
-        name=name,
-        args=ast.arguments(
-            posonlyargs=[],
-            args=[],
-            kwonlyargs=[],
-            kw_defaults=[],
-            defaults=[],
-        ),
-        body=[ast.Pass()],
-        decorator_list=[],
-    )
-    async_ast = ast.AsyncFunctionDef(
-        name=f'a{name}',
-        args=ast.arguments(
-            posonlyargs=[],
-            args=[],
-            kwonlyargs=[],
-            kw_defaults=[],
-            defaults=[],
-        ),
-        body=[ast.Pass()],
-        decorator_list=[],
-    )
-
     return Endpoint(
-        sync_ast=sync_ast,
-        async_ast=async_ast,
         sync_fn_name=name,
         async_fn_name=f'a{name}',
         method=method,

@@ -31,6 +31,7 @@ from otterapi.codegen.client import (
     generate_api_error_hierarchy,
     generate_base_client_class,
     generate_client_stub,
+    generate_type_adapter_cache,
 )
 from otterapi.codegen.client_layout import (
     build_client_module_body,
@@ -44,7 +45,6 @@ from otterapi.codegen.emit import (
     build_endpoints_module_body,
     endpoint_function_defs,
 )
-from otterapi.codegen.endpoints import async_request_fn, request_fn
 from otterapi.codegen.schema import SchemaLoader
 from otterapi.codegen.types import (
     BodyField,
@@ -940,50 +940,21 @@ class Codegen(OpenAPIProcessor):
         response_infos, response_model = self._get_response_models(operation)
         docs = self._build_operation_docs(operation)
 
-        async_fn, async_imports = async_request_fn(
-            name=async_fn_name,
-            method=method,
-            path=path,
-            response_model=response_model,
-            docs=docs,
-            parameters=parameters,
-            response_infos=response_infos,
-            request_body_info=request_body_info,
-        )
-
-        sync_fn, imports = request_fn(
-            name=fn_name,
-            method=method,
-            path=path,
-            response_model=response_model,
-            docs=docs,
-            parameters=parameters,
-            response_infos=response_infos,
-            request_body_info=request_body_info,
-        )
-
         # Extract tags from operation
         tags = list(operation.tags) if operation.tags else None
 
         ep = Endpoint(
-            sync_ast=sync_fn,
             sync_fn_name=fn_name,
             async_fn_name=async_fn_name,
-            async_ast=async_fn,
             method=method,
             path=path,
-            description=operation.description,
+            description=docs,
             tags=tags,
             operation_id=operation.operationId,
             parameters=parameters,
             request_body=request_body_info,
             response_type=response_model,
             response_infos=response_infos,
-        )
-
-        ep.add_imports([imports, async_imports])
-        self._add_endpoint_type_imports(
-            ep, parameters, request_body_info, response_model
         )
 
         return ep
@@ -995,28 +966,6 @@ class Codegen(OpenAPIProcessor):
             deprecation_notice = '.. deprecated::\n    This endpoint is deprecated.'
             docs = f'{docs}\n\n{deprecation_notice}' if docs else deprecation_notice
         return docs or None
-
-    def _add_endpoint_type_imports(
-        self,
-        ep: Endpoint,
-        parameters: list[Parameter],
-        request_body_info: RequestBodyInfo | None,
-        response_model: Type | None,
-    ) -> None:
-        """Collect annotation imports from parameter, request body, and response types."""
-        for param in parameters:
-            if param.type and param.type.annotation_imports:
-                ep.add_imports([param.type.annotation_imports])
-
-        if (
-            request_body_info
-            and request_body_info.type
-            and request_body_info.type.annotation_imports
-        ):
-            ep.add_imports([request_body_info.type.annotation_imports])
-
-        if response_model and response_model.annotation_imports:
-            ep.add_imports([response_model.annotation_imports])
 
     def _generate_endpoints(self) -> list[Endpoint]:
         """Generate all endpoints, naming every operation at once (see naming.py)."""
@@ -2045,6 +1994,8 @@ class Codegen(OpenAPIProcessor):
 
         # Add APIError = BaseAPIError alias for internal use
         body.append(_assign(_name('APIError'), _name('BaseAPIError')))
+
+        body.extend(generate_type_adapter_cache())
 
         # Add the client class
         body.append(class_ast)
