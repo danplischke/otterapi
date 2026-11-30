@@ -63,7 +63,12 @@ from otterapi.codegen.utils import (
     write_mod,
 )
 from otterapi.config import DocumentConfig
-from otterapi.exceptions import ConfigurationError
+from otterapi.exceptions import (
+    ConfigurationError,
+    OutputError,
+    SchemaValidationError,
+    UnsupportedFeatureError,
+)
 from otterapi.openapi.constants import (
     MediaType,
     base_media_type,
@@ -717,11 +722,20 @@ class Codegen(OpenAPIProcessor):
             return self._build_querystring_parameter(param)
 
         param_type = None
+        style, explode = _resolve_param_serialization(param)
+
         if param.schema_:
             assert self.typegen is not None
             param_type = self.typegen.schema_to_type(param.schema_)
-
-        style, explode = _resolve_param_serialization(param)
+        elif param.content:
+            content_type, media = next(iter(param.content.items()))
+            if media.schema_ is not None:
+                assert self.typegen is not None
+                param_type = self.typegen.schema_to_type(media.schema_)
+            if base_media_type(content_type) == MediaType.JSON or base_media_type(
+                content_type
+            ).endswith('+json'):
+                style, explode = 'json', False
 
         return Parameter(
             name=param.name,
@@ -1192,7 +1206,7 @@ class Codegen(OpenAPIProcessor):
         # Fetch declared servers through the adapter.
         servers = self._adapter.servers()
         if not servers:
-            raise ValueError(
+            raise ConfigurationError(
                 'No base url provided. Pass an absolute base URL with -b/--base-url, '
                 'set base_url in the otterapi config, or make sure the OpenAPI '
                 'document contains a valid servers section'
@@ -1200,9 +1214,9 @@ class Codegen(OpenAPIProcessor):
 
         # Only support single server
         if len(servers) > 1:
-            raise ValueError(
-                'Multiple servers are not supported. Pick one by passing '
-                '-b/--base-url or by setting base_url in the otterapi config.'
+            raise UnsupportedFeatureError(
+                'Multiple servers are not supported',
+                suggestion='Pick one by passing -b/--base-url or by setting base_url in the otterapi config.',
             )
 
         server = servers[0]
@@ -1212,7 +1226,7 @@ class Codegen(OpenAPIProcessor):
                 baseurl = baseurl.replace(f'{{{name}}}', variable.default)
 
         if not baseurl:
-            raise ValueError(
+            raise ConfigurationError(
                 'No base url provided. Pass an absolute base URL with -b/--base-url, '
                 'set base_url in the otterapi config, or make sure the OpenAPI '
                 'document contains a valid servers section'
@@ -1637,7 +1651,10 @@ class Codegen(OpenAPIProcessor):
             )
 
         if not self._adapter.has_paths():
-            raise ValueError('OpenAPI spec has no paths to generate endpoints from')
+            raise SchemaValidationError(
+                self.config.source,
+                errors=['OpenAPI spec has no paths to generate endpoints from'],
+            )
 
         directory = UPath(self.config.output)
         existed = directory.exists()
@@ -1657,7 +1674,10 @@ class Codegen(OpenAPIProcessor):
         directory.mkdir(parents=True, exist_ok=True)
 
         if not os.access(str(directory), os.W_OK):
-            raise RuntimeError(f'Directory {directory} is not writable')
+            raise OutputError(
+                str(directory),
+                cause=PermissionError(f'Directory {directory} is not writable'),
+            )
 
         generated_files: list[str] = []
         output_name = self.config.output

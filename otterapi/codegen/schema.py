@@ -17,6 +17,7 @@ import yaml
 from pydantic import TypeAdapter, ValidationError
 
 from otterapi.exceptions import (
+    SchemaError,
     SchemaLoadError,
     SchemaReferenceError,
     SchemaValidationError,
@@ -329,8 +330,14 @@ class SchemaLoader:
 
             return schema
 
+        except SchemaError:
+            raise
+        except ValidationError as e:
+            raise SchemaValidationError(
+                source, errors=self._format_validation_errors(e)
+            ) from e
         except Exception as e:
-            raise SchemaValidationError(source, errors=[str(e)])
+            raise SchemaError(f"Failed to upgrade schema from '{source}': {e}") from e
 
     def _format_validation_errors(
         self, error: ValidationError, limit: int = 15

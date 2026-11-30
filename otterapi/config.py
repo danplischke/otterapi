@@ -20,6 +20,8 @@ from typing import Any, Literal, cast
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
+from otterapi.exceptions import ConfigurationError
+
 DEFAULT_FILENAMES = ['otter.yaml', 'otter.yml', 'otter.json']
 
 # Default generated file names, also used as field descriptions/defaults below
@@ -1650,7 +1652,7 @@ def load_config_file(path: str | Path) -> dict:
             return load_yaml(path)
 
 
-class ConfigValidationError(ValueError):
+class ConfigValidationError(ConfigurationError, ValueError):
     """Raised when a config file loads but is semantically invalid.
 
     Wraps :class:`pydantic.ValidationError` with a friendlier multi-line
@@ -1660,9 +1662,9 @@ class ConfigValidationError(ValueError):
     """
 
     def __init__(self, message: str, *, source: str | Path | None, errors: list):
-        super().__init__(message)
         self.source = source
         self.errors = errors
+        ConfigurationError.__init__(self, message)
 
 
 def _format_pydantic_error(

@@ -92,6 +92,7 @@ typecheck = [
 
 [tool.hatch.build.targets.wheel]
 only-include = ["otterapi", "/README.md"]
+exclude = ["otterapi/tests"]
 
 [tool.hatch.build.targets.sdist]
 include = ["otterapi", "/README.md"]

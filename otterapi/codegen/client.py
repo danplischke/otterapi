@@ -659,7 +659,11 @@ def generate_base_client_class(
             'pydantic': {'TypeAdapter'},
             '._retry': {'_backoff_sleep', '_backoff_sleep_async'},
             '._logging': {'log_request', 'log_response'},
-            '._serialization': {'serialize_headers', 'serialize_query_params'},
+            '._serialization': {
+                'serialize_cookies',
+                'serialize_headers',
+                'serialize_query_params',
+            },
         }
     else:
         imports = {
@@ -669,7 +673,11 @@ def generate_base_client_class(
             'pydantic': {'TypeAdapter', 'RootModel'},
             '._retry': {'_backoff_sleep', '_backoff_sleep_async'},
             '._logging': {'log_request', 'log_response'},
-            '._serialization': {'serialize_headers', 'serialize_query_params'},
+            '._serialization': {
+                'serialize_cookies',
+                'serialize_headers',
+                'serialize_query_params',
+            },
         }
 
     # Build __init__ method
@@ -1352,6 +1360,9 @@ def _build_request_json_method(
             _argument(
                 'headers', _union_expr([_name('dict'), ast.Constant(value=None)])
             ),
+            _argument(
+                'cookies', _union_expr([_name('dict'), ast.Constant(value=None)])
+            ),
             _argument('json', _union_expr([_name('Any'), ast.Constant(value=None)])),
             _argument('data', _union_expr([_name('Any'), ast.Constant(value=None)])),
             _argument('files', _union_expr([_name('Any'), ast.Constant(value=None)])),
@@ -1366,6 +1377,7 @@ def _build_request_json_method(
         kw_defaults=[
             ast.Constant(value=None),  # params
             ast.Constant(value=None),  # headers
+            ast.Constant(value=None),  # cookies
             ast.Constant(value=None),  # json
             ast.Constant(value=None),  # data
             ast.Constant(value=None),  # files
@@ -1384,6 +1396,7 @@ def _build_request_json_method(
         keywords=[
             ast.keyword(arg='params', value=_name('params')),
             ast.keyword(arg='headers', value=_name('headers')),
+            ast.keyword(arg='cookies', value=_name('cookies')),
             ast.keyword(arg='json', value=_name('json')),
             ast.keyword(arg='data', value=_name('data')),
             ast.keyword(arg='files', value=_name('files')),
@@ -1436,6 +1449,9 @@ def _build_request_method(
             _argument(
                 'headers', _union_expr([_name('dict'), ast.Constant(value=None)])
             ),
+            _argument(
+                'cookies', _union_expr([_name('dict'), ast.Constant(value=None)])
+            ),
             _argument('json', _union_expr([_name('Any'), ast.Constant(value=None)])),
             _argument('data', _union_expr([_name('Any'), ast.Constant(value=None)])),
             _argument('files', _union_expr([_name('Any'), ast.Constant(value=None)])),
@@ -1450,6 +1466,7 @@ def _build_request_method(
         kw_defaults=[
             ast.Constant(value=None),  # params
             ast.Constant(value=None),  # headers
+            ast.Constant(value=None),  # cookies
             ast.Constant(value=None),  # json
             ast.Constant(value=None),  # data
             ast.Constant(value=None),  # files
@@ -1555,7 +1572,13 @@ def _build_wire_format_stmts() -> list[ast.stmt]:
         ),
         _assign(
             _request_item('headers'),
-            _call(_name('serialize_headers'), args=[_request_get('headers')]),
+            _call(
+                _name('serialize_cookies'),
+                args=[
+                    _name('cookies'),
+                    _call(_name('serialize_headers'), args=[_request_get('headers')]),
+                ],
+            ),
         ),
     ]
 

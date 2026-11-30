@@ -547,6 +547,22 @@ class ParameterASTBuilder:
         )
 
     @staticmethod
+    def build_cookie_params(parameters: list[Parameter]) -> ast.Dict | None:
+        """Build a dictionary AST node for cookie parameters.
+
+        Creates an AST Dict node mapping cookie parameter names to their values.
+        Only includes parameters where location == 'cookie'.
+        """
+        cookie_params = [p for p in parameters if p.location == 'cookie']
+        if not cookie_params:
+            return None
+
+        return ast.Dict(
+            keys=[ast.Constant(value=param.name) for param in cookie_params],
+            values=[_name(param.name_sanitized) for param in cookie_params],
+        )
+
+    @staticmethod
     def build_path_expr(path: str, parameters: list[Parameter]) -> ast.expr:
         """Build an f-string or constant for the request path.
 
@@ -1587,6 +1603,11 @@ class EndpointFunctionFactory:
         )
         if header_params:
             page_keywords.append(ast.keyword(arg='headers', value=header_params))
+        cookie_params = ParameterASTBuilder.build_cookie_params(
+            self.config.parameters or []
+        )
+        if cookie_params:
+            page_keywords.append(ast.keyword(arg='cookies', value=cookie_params))
         body_keyword = self._build_fetch_page_body_keyword()
         if body_keyword is not None:
             page_keywords.append(body_keyword)
@@ -1741,6 +1762,7 @@ class EndpointFunctionFactory:
         path_expr = ParameterASTBuilder.build_path_expr(self.config.path, parameters)
         query_params = ParameterASTBuilder.build_query_params(parameters)
         header_params = ParameterASTBuilder.build_header_params(parameters)
+        cookie_params = ParameterASTBuilder.build_cookie_params(parameters)
         body_expr, body_param_name = ParameterASTBuilder.build_body_expr(
             self.config.request_body_info
         )
@@ -1761,6 +1783,9 @@ class EndpointFunctionFactory:
 
         if header_params:
             request_keywords.append(ast.keyword(arg='headers', value=header_params))
+
+        if cookie_params:
+            request_keywords.append(ast.keyword(arg='cookies', value=cookie_params))
 
         if body_expr and body_param_name:
             request_keywords.append(ast.keyword(arg=body_param_name, value=body_expr))

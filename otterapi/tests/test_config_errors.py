@@ -74,6 +74,17 @@ class TestConfigValidationError:
         assert isinstance(exc.value.errors, list)
         assert len(exc.value.errors) >= 1
 
+    def test_inherits_from_otterapi_configuration_error(self, tmp_path: Path):
+        from otterapi.exceptions import ConfigurationError, OtterAPIError
+
+        bad = {'documents': [{'source': 'spec.json'}]}
+        path = _write(tmp_path, 'otter.yaml', bad)
+        with pytest.raises(ConfigValidationError) as exc:
+            get_config(str(path))
+        assert isinstance(exc.value, ConfigurationError)
+        assert isinstance(exc.value, OtterAPIError)
+        assert isinstance(exc.value, ValueError)
+
     def test_valid_config_does_not_raise(self, tmp_path: Path):
         good = {
             'documents': [

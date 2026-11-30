@@ -34,6 +34,7 @@ __all__ = [
     'build_multipart_body',
     'build_request_body',
     'format_path_param',
+    'serialize_cookies',
     'serialize_headers',
     'serialize_query_params',
 ]
@@ -158,6 +159,10 @@ def _query_pairs(
     name: str, value: Any, style: str, explode: bool
 ) -> list[tuple[str, str]]:
     """Expand one query parameter into the pairs that go on the wire."""
+    if style == 'json':
+        mapping = _as_mapping(value)
+        payload = mapping if mapping is not None else value
+        return [(name, json.dumps(payload, default=_json_default))]
     if isinstance(value, (Enum, str, bytes, bytearray)):
         return [(name, _scalar(value))]
     mapping = _as_mapping(value)
@@ -221,8 +226,45 @@ def serialize_headers(headers: Any) -> dict[str, str]:
         if _is_sequence(value):
             rendered[name] = ','.join(_scalar(v) for v in value if v is not None)
         else:
-            rendered[name] = _scalar(value)
+            mapping = _as_mapping(value)
+            if mapping is not None:
+                rendered[name] = json.dumps(mapping, default=_json_default)
+            else:
+                rendered[name] = _scalar(value)
     return rendered
+
+
+def serialize_cookies(cookies: Any, headers: dict[str, str]) -> dict[str, str]:
+    """Merge cookie parameters into ``headers['Cookie']``.
+
+    httpx2 deprecates per-request ``cookies=`` kwargs, and an explicit
+    ``Cookie`` header (for example from cookie-based API key auth) would
+    otherwise be ignored when ``cookies=`` is passed.  Appending serialized
+    cookie pairs to ``Cookie`` avoids both issues and preserves any existing
+    cookies on the request.
+    """
+    if not cookies:
+        return headers
+    pairs: list[str] = []
+    for name, value in cookies.items():
+        if value is None or value is NOTSET:
+            continue
+        mapping = _as_mapping(value)
+        if mapping is not None:
+            pairs.append(f'{name}={json.dumps(mapping, default=_json_default)}')
+        elif _is_sequence(value):
+            pairs.append(
+                f'{name}={",".join(_scalar(v) for v in value if v is not None)}'
+            )
+        else:
+            pairs.append(f'{name}={_scalar(value)}')
+    if not pairs:
+        return headers
+    cookie_key = next((k for k in headers if k.lower() == 'cookie'), 'Cookie')
+    existing = headers.get(cookie_key)
+    joined = '; '.join(pairs)
+    headers[cookie_key] = f'{existing}; {joined}' if existing else joined
+    return headers
 
 
 def build_request_body(
@@ -352,6 +394,11 @@ def format_path_param(
     Returns:
         The encoded string to interpolate into the request path.
     """
+    if style == 'json':
+        mapping = _as_mapping(value)
+        payload = mapping if mapping is not None else value
+        return _quote(json.dumps(payload, default=_json_default))
+
     if isinstance(value, (Enum, str, bytes, bytearray)):
         rendered = _quote(_scalar(value))
     else:

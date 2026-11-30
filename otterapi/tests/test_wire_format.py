@@ -782,3 +782,115 @@ class TestHttpLibrary:
         client._sync_client = httpx.Client(transport=httpx.MockTransport(handler))
         mod.place_order(mod.models.Order(id=7), client=client)
         assert sent[0].content == b'{"id":7}'
+
+
+# ---------------------------------------------------------------------------
+# Cookie parameters & content-based parameters
+# ---------------------------------------------------------------------------
+
+
+class TestCookieAndContentParameters:
+    def test_cookie_parameters_are_sent_in_cookie_header(self, tmp_path: Path):
+        spec = {
+            'openapi': '3.1.0',
+            'info': {'title': 'Cookies', 'version': '1.0'},
+            'servers': [{'url': 'https://api.example.com'}],
+            'paths': {
+                '/profile': {
+                    'get': {
+                        'operationId': 'getProfile',
+                        'parameters': [
+                            {
+                                'name': 'session_id',
+                                'in': 'cookie',
+                                'required': True,
+                                'schema': {'type': 'string'},
+                            },
+                            {
+                                'name': 'theme',
+                                'in': 'cookie',
+                                'required': False,
+                                'schema': {'type': 'string'},
+                            },
+                        ],
+                        'responses': {'200': {'description': 'ok'}},
+                    }
+                }
+            },
+        }
+        mod = _generate(tmp_path, spec, 'wire_cookies')
+        rec = Recorder()
+        client = rec.bind(mod.Client())
+        mod.get_profile('abc123', theme='dark', client=client)
+        assert rec.request is not None
+        assert rec.request.headers.get('cookie') == 'session_id=abc123; theme=dark'
+
+        # Optional unset cookie is omitted, and existing Cookie header is preserved.
+        rec2 = Recorder()
+        client_with_cookie = rec2.bind(mod.Client(headers={'Cookie': 'existing=1'}))
+        mod.get_profile('xyz', client=client_with_cookie)
+        assert rec2.request is not None
+        assert rec2.request.headers.get('cookie') == 'existing=1; session_id=xyz'
+
+    def test_content_based_json_parameters_are_typed_and_serialized(
+        self, tmp_path: Path
+    ):
+        spec = {
+            'openapi': '3.1.0',
+            'info': {'title': 'ContentParams', 'version': '1.0'},
+            'servers': [{'url': 'https://api.example.com'}],
+            'components': {
+                'schemas': {
+                    'Filter': {
+                        'type': 'object',
+                        'properties': {
+                            'color': {'type': 'string'},
+                            'min_size': {'type': 'integer'},
+                        },
+                        'required': ['color'],
+                    }
+                }
+            },
+            'paths': {
+                '/items': {
+                    'get': {
+                        'operationId': 'listItems',
+                        'parameters': [
+                            {
+                                'name': 'filter',
+                                'in': 'query',
+                                'required': True,
+                                'content': {
+                                    'application/json': {
+                                        'schema': {
+                                            '$ref': '#/components/schemas/Filter'
+                                        }
+                                    }
+                                },
+                            },
+                            {
+                                'name': 'X-Meta',
+                                'in': 'header',
+                                'required': False,
+                                'content': {
+                                    'application/json': {
+                                        'schema': {
+                                            '$ref': '#/components/schemas/Filter'
+                                        }
+                                    }
+                                },
+                            },
+                        ],
+                        'responses': {'200': {'description': 'ok'}},
+                    }
+                }
+            },
+        }
+        mod = _generate(tmp_path, spec, 'wire_content_params')
+        rec = Recorder()
+        client = rec.bind(mod.Client())
+        flt = mod.models.Filter(color='red', min_size=3)
+        mod.list_items(flt, X_Meta=flt, client=client)
+        assert rec.request is not None
+        assert rec.request.url.params['filter'] == '{"color": "red", "min_size": 3}'
+        assert rec.request.headers.get('x-meta') == '{"color": "red", "min_size": 3}'
