@@ -7,6 +7,7 @@ HTTP_METHODS: tuple[str, ...] = (
     'head',
     'options',
     'trace',
+    'query',  # OpenAPI 3.2
 )
 
 

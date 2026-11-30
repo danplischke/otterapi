@@ -64,7 +64,11 @@ from otterapi.codegen.utils import (
 )
 from otterapi.config import DocumentConfig
 from otterapi.exceptions import ConfigurationError
-from otterapi.openapi.constants import HTTP_METHODS, is_json_media_type
+from otterapi.openapi.constants import (
+    MediaType,
+    base_media_type,
+    is_json_media_type,
+)
 from otterapi.openapi.v3_2.v3_2 import (
     OpenAPI as OpenAPIv3_2,
     Operation,
@@ -585,7 +589,9 @@ class Codegen(OpenAPIProcessor):
             if param is None:
                 continue
 
-            all_params.append(self._build_parameter(param))
+            built = self._build_parameter(param)
+            if built is not None:
+                all_params.append(built)
             param_keys_seen.add((param.name, param.in_))
 
         # Then, add path-level parameters that weren't overridden
@@ -595,7 +601,9 @@ class Codegen(OpenAPIProcessor):
                 continue
 
             if (param.name, param.in_) not in param_keys_seen:
-                all_params.append(self._build_parameter(param))
+                built = self._build_parameter(param)
+                if built is not None:
+                    all_params.append(built)
 
         # Distinct OpenAPI parameters can map to the same Python identifier
         # (e.g. a query and header of the same name, or "user id" and
@@ -699,8 +707,15 @@ class Codegen(OpenAPIProcessor):
             self.config.auth.env_vars,
         )
 
-    def _build_parameter(self, param: OpenAPIParameter) -> Parameter:
-        """Build a Parameter from a resolved OpenAPI parameter object."""
+    def _build_parameter(self, param: OpenAPIParameter) -> Parameter | None:
+        """Build a Parameter from a resolved OpenAPI parameter object.
+
+        Returns None for a parameter the generated client cannot send, after
+        logging why.
+        """
+        if param.in_ == 'querystring':
+            return self._build_querystring_parameter(param)
+
         param_type = None
         if param.schema_:
             assert self.typegen is not None
@@ -719,6 +734,45 @@ class Codegen(OpenAPIProcessor):
             description=param.description,
             style=style,
             explode=explode,
+        )
+
+    def _build_querystring_parameter(self, param: OpenAPIParameter) -> Parameter | None:
+        """Map an OpenAPI 3.2 ``in: querystring`` parameter onto a query parameter.
+
+        A ``querystring`` parameter describes the whole query string through
+        ``content``. Form-encoded content is exactly an exploded ``form``
+        object, which the runtime already serialises key by key, so it becomes
+        one object-valued query parameter. Other media types would need the
+        query string built from a serialised document and are skipped.
+        """
+        form_schema = next(
+            (
+                media.schema_
+                for content_type, media in (param.content or {}).items()
+                if base_media_type(content_type) == MediaType.FORM_URLENCODED
+            ),
+            None,
+        )
+        if form_schema is None:
+            logger.warning(
+                'Skipping querystring parameter %r: only '
+                'application/x-www-form-urlencoded content with a schema is '
+                'supported (got %s).',
+                param.name,
+                ', '.join(sorted(param.content or {})) or 'no content',
+            )
+            return None
+
+        assert self.typegen is not None
+        return Parameter(
+            name=param.name,
+            name_sanitized=sanitize_parameter_field_name(param.name),
+            location='query',
+            required=param.required or False,
+            type=self.typegen.schema_to_type(form_schema),
+            description=param.description,
+            style='form',
+            explode=True,
         )
 
     def _resolve_parameter_reference(
@@ -1035,10 +1089,8 @@ class Codegen(OpenAPIProcessor):
             path_item_parameters = (
                 path_item.parameters if hasattr(path_item, 'parameters') else None
             )
-            for method in HTTP_METHODS:
-                operation = getattr(path_item, method, None)
-                if operation:
-                    pending.append((path, method, operation, path_item_parameters))
+            for method, operation in path_item.operations():
+                pending.append((path, method, operation, path_item_parameters))
 
         names = assign_names(
             [

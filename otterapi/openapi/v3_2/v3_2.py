@@ -1,13 +1,19 @@
-"""OpenAPI 3.2 specification models.
+"""Object models shared by OpenAPI 3.1 and 3.2 documents.
 
-This module provides Pydantic models for the OpenAPI 3.2 specification,
-building on top of OpenAPI 3.1 with additional features.
+3.2 only *adds* to 3.1 (``query`` and ``additionalOperations`` on path items,
+tag nesting, ``$self``, sequential media types, the device-authorization flow,
+...), so a single set of models parses both. Only the root differs:
+:class:`OpenAPI` here accepts ``3.2.x`` documents and
+:class:`otterapi.openapi.v3_1.OpenAPI` accepts ``3.1.x`` ones and upgrades them
+to this model. The fields mirror the official meta-schema shipped next to this
+module as ``spec.json``.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from enum import Enum
-from typing import Annotated, Any, Literal, Union
+from typing import Annotated, Any, ClassVar, Literal, Union
 
 from pydantic import (
     AnyUrl,
@@ -18,13 +24,15 @@ from pydantic import (
     RootModel,
     StringConstraints,
     field_validator,
+    model_validator,
 )
 
 from .._lenient import LenientRefModel
+from ..constants import HTTP_METHODS
 
 
 class Reference(BaseModel):
-    """Reference object for OpenAPI 3.2."""
+    """Reference object."""
 
     ref: str = Field(..., alias='$ref')
     summary: str | None = None
@@ -76,8 +84,10 @@ class Type(Enum):
 class Discriminator(BaseModel):
     """Discriminator for polymorphism."""
 
-    propertyName: str
+    # Optional since 3.2, when ``defaultMapping`` names the fallback schema.
+    propertyName: str | None = None
     mapping: dict[str, str] | None = None
+    defaultMapping: str | None = None
 
 
 class XML(LenientRefModel):
@@ -88,6 +98,7 @@ class XML(LenientRefModel):
     name: str | None = None
     namespace: AnyUrl | None = None
     prefix: str | None = None
+    nodeType: Literal['element', 'attribute', 'text', 'cdata', 'none'] | None = None
     attribute: bool | None = False
     wrapped: bool | None = False
 
@@ -100,12 +111,15 @@ class Example(LenientRefModel):
     summary: str | None = None
     description: str | None = None
     value: Any | None = None
+    dataValue: Any | None = None
+    serializedValue: str | None = None
     externalValue: str | None = None
 
 
 class ParameterLocation(Enum):
     path = 'path'
     query = 'query'
+    querystring = 'querystring'
     header = 'header'
     cookie = 'cookie'
 
@@ -118,6 +132,7 @@ class ParameterStyle(Enum):
     spaceDelimited = 'spaceDelimited'
     pipeDelimited = 'pipeDelimited'
     deepObject = 'deepObject'
+    cookie = 'cookie'
 
 
 class SecurityRequirement(RootModel[dict[str, list[str]]]):
@@ -167,40 +182,66 @@ class CookieParameter(BaseModel):
 class SecuritySchemeType(Enum):
     apiKey = 'apiKey'
     http = 'http'
+    mutualTLS = 'mutualTLS'
     oauth2 = 'oauth2'
     openIdConnect = 'openIdConnect'
 
 
-class APIKeySecurityScheme(BaseModel):
+class _SecuritySchemeBase(LenientRefModel):
+    """Fields every security scheme shares.
+
+    The concrete schemes are told apart inside :class:`SecurityScheme` by the
+    fields they declare, so an unknown key must fail the branch rather than be
+    stripped, and ``type`` must match the scheme the class models.
+    """
+
+    model_config = ConfigDict(extra='allow', populate_by_name=True)
+
+    LENIENT_STRIPPABLE: ClassVar[bool] = False
+    SCHEME_TYPE: ClassVar[SecuritySchemeType]
+
+    type: SecuritySchemeType
+    description: str | None = None
+    deprecated: bool | None = False
+
+    @field_validator('type')
+    @classmethod
+    def _matches_scheme(cls, value: SecuritySchemeType) -> SecuritySchemeType:
+        if value is not cls.SCHEME_TYPE:
+            raise ValueError(f'{cls.__name__} requires type {cls.SCHEME_TYPE.value!r}')
+        return value
+
+
+class APIKeySecurityScheme(_SecuritySchemeBase):
     """API Key security scheme."""
 
-    model_config = ConfigDict(extra='forbid')
+    SCHEME_TYPE: ClassVar[SecuritySchemeType] = SecuritySchemeType.apiKey
 
-    type: SecuritySchemeType
     name: str
     in_: ParameterLocation = Field(..., alias='in')
-    description: str | None = None
 
 
-class HTTPSecurityScheme(BaseModel):
+class HTTPSecurityScheme(_SecuritySchemeBase):
     """HTTP security scheme."""
 
-    model_config = ConfigDict(extra='forbid')
+    SCHEME_TYPE: ClassVar[SecuritySchemeType] = SecuritySchemeType.http
 
-    type: SecuritySchemeType
     scheme: str
     bearerFormat: str | None = None
-    description: str | None = None
 
 
-class OpenIdConnectSecurityScheme(BaseModel):
+class MutualTLSSecurityScheme(_SecuritySchemeBase):
+    """Mutual TLS security scheme."""
+
+    SCHEME_TYPE: ClassVar[SecuritySchemeType] = SecuritySchemeType.mutualTLS
+
+
+class OpenIdConnectSecurityScheme(_SecuritySchemeBase):
     """OpenID Connect security scheme."""
 
-    model_config = ConfigDict(extra='forbid')
+    SCHEME_TYPE: ClassVar[SecuritySchemeType] = SecuritySchemeType.openIdConnect
 
-    type: SecuritySchemeType
     openIdConnectUrl: str
-    description: str | None = None
 
 
 class ImplicitOAuthFlow(LenientRefModel):
@@ -244,10 +285,35 @@ class AuthorizationCodeOAuthFlow(LenientRefModel):
     scopes: dict[str, str]
 
 
-class Callback(RootModel[dict[Annotated[str, StringConstraints(pattern=r'^x-')], Any]]):
-    """Callback object."""
+class DeviceAuthorizationOAuthFlow(LenientRefModel):
+    """OAuth2 device authorization flow (RFC 8628, new in 3.2)."""
 
-    root: dict[Annotated[str, StringConstraints(pattern=r'^x-')], Any]
+    model_config = ConfigDict(extra='allow')
+
+    deviceAuthorizationUrl: str
+    tokenUrl: str
+    refreshUrl: str | None = None
+    scopes: dict[str, str]
+
+
+class Callback(RootModel[dict[str, Union['PathItem', 'Reference']]]):
+    """Callback object: runtime expression -> Path Item."""
+
+    root: dict[str, PathItem | Reference]
+
+    @model_validator(mode='before')
+    @classmethod
+    def _drop_extensions(cls, data: Any) -> Any:
+        # A root model has nowhere to keep ``x-*`` extensions, and nothing
+        # reads them on a callback, so they are dropped rather than validated
+        # as Path Items.
+        if isinstance(data, dict):
+            return {
+                key: value
+                for key, value in data.items()
+                if not (isinstance(key, str) and key.startswith('x-'))
+            }
+        return data
 
 
 class Info(LenientRefModel):
@@ -270,19 +336,32 @@ class Server(LenientRefModel):
     model_config = ConfigDict(extra='allow')
 
     url: str
+    name: str | None = None
     description: str | None = None
     variables: dict[str, ServerVariable] | None = None
 
 
 class Schema(LenientRefModel):
-    """JSON Schema object for OpenAPI 3.2.
+    """Schema object: JSON Schema 2020-12 plus the OpenAPI vocabulary.
 
-    OpenAPI 3.2 continues to use JSON Schema 2020-12 with OpenAPI vocabulary.
+    Declares the 2020-12 core, applicator, validation, content and
+    unevaluated keywords so strict parsing accepts any valid 3.1/3.2 schema.
+    Codegen reads only some of them; the rest are parsed and kept.
     """
 
     model_config = ConfigDict(extra='allow')
 
-    # Core JSON Schema keywords
+    # Core vocabulary
+    id_: str | None = Field(None, alias='$id')
+    schema_dialect: str | None = Field(None, alias='$schema')
+    anchor: str | None = Field(None, alias='$anchor')
+    dynamicAnchor: str | None = Field(None, alias='$dynamicAnchor')
+    dynamicRef: str | None = Field(None, alias='$dynamicRef')
+    vocabulary: dict[str, bool] | None = Field(None, alias='$vocabulary')
+    comment: str | None = Field(None, alias='$comment')
+    defs: dict[str, Schema | Reference] | None = Field(None, alias='$defs')
+
+    # Validation vocabulary
     title: str | None = None
     multipleOf: PositiveFloat | None = None
     maximum: float | None = None
@@ -295,10 +374,14 @@ class Schema(LenientRefModel):
     maxItems: Annotated[int, Field(ge=0)] | None = None
     minItems: Annotated[int, Field(ge=0)] | None = 0
     uniqueItems: bool | None = False
+    maxContains: Annotated[int, Field(ge=0)] | None = None
+    minContains: Annotated[int, Field(ge=0)] | None = None
     maxProperties: Annotated[int, Field(ge=0)] | None = None
     minProperties: Annotated[int, Field(ge=0)] | None = 0
     required: list[str] | None = None
+    dependentRequired: dict[str, list[str]] | None = None
     enum: list[Any] | None = None
+    const: Any | None = None
 
     # Type can be an array for nullable types
     type: Type | list[Type] | None = None
@@ -309,31 +392,34 @@ class Schema(LenientRefModel):
     oneOf: list[Schema | Reference] | None = None
     anyOf: list[Schema | Reference] | None = None
 
+    # Conditional keywords
+    if_: Schema | Reference | None = Field(None, alias='if')
+    then: Schema | Reference | None = None
+    else_: Schema | Reference | None = Field(None, alias='else')
+    dependentSchemas: dict[str, Schema | Reference] | None = None
+
     # Array keywords
     items: Schema | Reference | None = None
     prefixItems: list[Schema | Reference] | None = None
-    contains: Schema | Reference | None = None  # New in 3.2
+    contains: Schema | Reference | None = None
+    unevaluatedItems: Schema | Reference | bool | None = None
 
     # Object keywords
     properties: dict[str, Schema | Reference] | None = None
     additionalProperties: Schema | Reference | bool | None = True
     patternProperties: dict[str, Schema | Reference] | None = None
-    propertyNames: Schema | Reference | None = None  # New in 3.2
+    propertyNames: Schema | Reference | None = None
+    unevaluatedProperties: Schema | Reference | bool | None = None
 
-    # String keywords
+    # String and content keywords
     format: str | None = None
-    contentMediaType: str | None = None  # New in 3.2
-    contentEncoding: str | None = None  # New in 3.2
+    contentMediaType: str | None = None
+    contentEncoding: str | None = None
+    contentSchema: Schema | Reference | None = None
 
     # Metadata
     description: str | None = None
     default: Any | None = None
-
-    # Conditional keywords
-    if_: Schema | Reference | None = Field(None, alias='if')  # New in 3.2
-    then: Schema | Reference | None = None  # New in 3.2
-    else_: Schema | Reference | None = Field(None, alias='else')  # New in 3.2
-    dependentSchemas: dict[str, Schema | Reference] | None = None  # New in 3.2
 
     # OpenAPI-specific keywords
     discriminator: Discriminator | None = None
@@ -352,8 +438,13 @@ class Tag(LenientRefModel):
     model_config = ConfigDict(extra='allow')
 
     name: str
+    summary: str | None = None
     description: str | None = None
     externalDocs: ExternalDocumentation | None = None
+    # Since 3.2: ``parent`` nests this tag under another tag by name, and
+    # ``kind`` is a free-form category such as ``nav``.
+    parent: str | None = None
+    kind: str | None = None
 
 
 class OAuthFlows(LenientRefModel):
@@ -365,6 +456,7 @@ class OAuthFlows(LenientRefModel):
     password: PasswordOAuthFlow | None = None
     clientCredentials: ClientCredentialsFlow | None = None
     authorizationCode: AuthorizationCodeOAuthFlow | None = None
+    deviceAuthorization: DeviceAuthorizationOAuthFlow | None = None
 
 
 class Link(LenientRefModel):
@@ -380,20 +472,20 @@ class Link(LenientRefModel):
     server: Server | None = None
 
 
-class OAuth2SecurityScheme(BaseModel):
+class OAuth2SecurityScheme(_SecuritySchemeBase):
     """OAuth2 security scheme."""
 
-    model_config = ConfigDict(extra='forbid')
+    SCHEME_TYPE: ClassVar[SecuritySchemeType] = SecuritySchemeType.oauth2
 
-    type: SecuritySchemeType
     flows: OAuthFlows
-    description: str | None = None
+    oauth2MetadataUrl: str | None = None
 
 
 class SecurityScheme(
     RootModel[
         APIKeySecurityScheme
         | HTTPSecurityScheme
+        | MutualTLSSecurityScheme
         | OAuth2SecurityScheme
         | OpenIdConnectSecurityScheme
     ]
@@ -403,6 +495,7 @@ class SecurityScheme(
     root: (
         APIKeySecurityScheme
         | HTTPSecurityScheme
+        | MutualTLSSecurityScheme
         | OAuth2SecurityScheme
         | OpenIdConnectSecurityScheme
     )
@@ -483,6 +576,13 @@ class Components(LenientRefModel):
         ]
         | None
     ) = None
+    mediaTypes: (
+        dict[
+            Annotated[str, StringConstraints(pattern=r'^[a-zA-Z0-9\.\-_]+$')],
+            Reference | MediaType,
+        ]
+        | None
+    ) = None
 
 
 class Response(LenientRefModel):
@@ -490,7 +590,9 @@ class Response(LenientRefModel):
 
     model_config = ConfigDict(extra='allow')
 
-    description: str
+    summary: str | None = None
+    # Optional since 3.2.
+    description: str | None = None
     headers: dict[str, Header | Reference] | None = None
     content: dict[str, MediaType] | None = None
     links: dict[str, Link | Reference] | None = None
@@ -501,10 +603,16 @@ class MediaType(LenientRefModel):
 
     model_config = ConfigDict(extra='allow')
 
+    description: str | None = None
     schema_: Schema | Reference | None = Field(None, alias='schema')
+    # Since 3.2: the schema of each item of a sequential media type
+    # (``application/jsonl``, ``text/event-stream``, ``multipart/mixed``, ...).
+    itemSchema: Schema | Reference | None = None
     example: Any | None = None
     examples: dict[str, Example | Reference] | None = None
     encoding: dict[str, Encoding] | None = None
+    prefixEncoding: list[Encoding] | None = None
+    itemEncoding: Encoding | None = None
 
 
 class Header(LenientRefModel):
@@ -560,8 +668,40 @@ class PathItem(LenientRefModel):
     head: Operation | None = None
     patch: Operation | None = None
     trace: Operation | None = None
+    query: Operation | None = None
+    # Since 3.2: any other method, keyed by its exact name (``LINK``, ...).
+    additionalOperations: dict[str, Operation] | None = None
     servers: list[Server] | None = None
     parameters: list[Parameter | Reference] | None = None
+
+    @field_validator('additionalOperations')
+    @classmethod
+    def _no_fixed_methods(
+        cls, value: dict[str, Operation] | None
+    ) -> dict[str, Operation] | None:
+        # The fixed fields own these methods; repeating one here would yield a
+        # second operation for the same method and path.
+        clashing = sorted(m for m in value or {} if m.lower() in HTTP_METHODS)
+        if clashing:
+            raise ValueError(
+                f'additionalOperations must not redefine {", ".join(clashing)}; '
+                'use the path item field of the same name'
+            )
+        return value
+
+    def operations(self) -> Iterator[tuple[str, Operation]]:
+        """Yield ``(method, operation)`` for every operation on this path.
+
+        Covers the fixed method fields and ``additionalOperations``. Methods
+        are lower-cased, the convention the rest of codegen uses; HTTP clients
+        upper-case them on the wire.
+        """
+        for method in HTTP_METHODS:
+            operation = getattr(self, method)
+            if operation is not None:
+                yield method, operation
+        for method, operation in (self.additionalOperations or {}).items():
+            yield method.lower(), operation
 
 
 class Operation(LenientRefModel):
@@ -627,6 +767,10 @@ class Encoding(LenientRefModel):
     style: ParameterStyle | None = None
     explode: bool | None = None
     allowReserved: bool | None = False
+    # Since 3.2: nested encodings for multipart parts.
+    encoding: dict[str, Encoding] | None = None
+    prefixEncoding: list[Encoding] | None = None
+    itemEncoding: Encoding | None = None
 
 
 class Webhook(RootModel[dict[str, Union['PathItem', Reference]]]):
@@ -635,18 +779,12 @@ class Webhook(RootModel[dict[str, Union['PathItem', Reference]]]):
     root: dict[str, PathItem | Reference]
 
 
-class OpenAPI(LenientRefModel):
-    """OpenAPI 3.2 root document."""
+class DocumentRoot(LenientRefModel):
+    """Root fields shared by OpenAPI 3.1 and 3.2 documents."""
 
     model_config = ConfigDict(extra='allow')
 
-    openapi: Annotated[
-        str, StringConstraints(pattern=r'^3\.2\.\d+(-.+)?$')
-    ]  # Updated for 3.2.x
     info: Info
-    jsonSchemaDialect: str | None = (
-        'https://spec.openapis.org/oas/3.2/dialect/base'  # Updated for 3.2
-    )
     servers: list[Server] | None = None
     paths: Paths | None = None
     webhooks: dict[str, PathItem | Reference] | None = None
@@ -654,6 +792,15 @@ class OpenAPI(LenientRefModel):
     security: list[SecurityRequirement] | None = None
     tags: list[Tag] | None = None
     externalDocs: ExternalDocumentation | None = None
+
+
+class OpenAPI(DocumentRoot):
+    """OpenAPI 3.2 root document."""
+
+    openapi: Annotated[str, StringConstraints(pattern=r'^3\.2\.\d+(-.+)?$')]
+    # The document's own URI, the base for resolving relative references.
+    self_: str | None = Field(None, alias='$self')
+    jsonSchemaDialect: str | None = 'https://spec.openapis.org/oas/3.2/dialect/base'
 
 
 # Rebuild models to resolve forward references
@@ -668,3 +815,4 @@ Operation.model_rebuild()
 Parameter.model_rebuild()
 Header.model_rebuild()
 Webhook.model_rebuild()
+Callback.model_rebuild()

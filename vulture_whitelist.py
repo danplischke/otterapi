@@ -46,6 +46,10 @@ _.validate_and_convert_paths
 
 # v3_2.py — coerces invalid Parameter.style values to None instead of raising
 _._coerce_style
+# v3_2.py — security scheme type check, callback x-* filter, additionalOperations
+_._matches_scheme
+_._drop_extensions
+_._no_fixed_methods
 
 # ---------------------------------------------------------------------------
 # ast.NodeVisitor hooks  (dispatched by node type, never called by name)
@@ -74,8 +78,9 @@ _.boolean
 _.integer
 _.number
 
-# v3.py / v3_1.py — ParameterLocation enum
+# v3.py / v3_2.py — ParameterLocation enum
 _.query
+_.querystring
 _.cookie
 
 # v3.py / v3_1.py — ParameterStyle enum
@@ -98,7 +103,8 @@ _.pathItems
 _.flow
 _.swagger
 
-# v3_2.py — License model and JSON Schema extension fields
+# v3_2.py (shared by 3.1 and 3.2) — fields declared so strict parsing accepts
+# valid documents; codegen does not read them.
 _.identifier
 _.contains
 _.propertyNames
@@ -108,6 +114,31 @@ _.if_
 _.then
 _.else_
 _.dependentSchemas
+# JSON Schema 2020-12 keywords
+_.id_
+_.schema_dialect
+_.anchor
+_.dynamicAnchor
+_.dynamicRef
+_.vocabulary
+_.comment
+_.defs
+_.maxContains
+_.minContains
+_.dependentRequired
+_.unevaluatedItems
+_.contentSchema
+# OpenAPI 3.2 additions
+_.defaultMapping
+_.nodeType
+_.dataValue
+_.serializedValue
+_.deviceAuthorizationUrl
+_.oauth2MetadataUrl
+_.mediaTypes
+_.itemSchema
+_.prefixEncoding
+_.itemEncoding
 
 # ---------------------------------------------------------------------------
 # Runtime template files (otterapi/codegen/runtime/)
