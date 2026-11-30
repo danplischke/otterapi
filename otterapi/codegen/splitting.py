@@ -26,7 +26,7 @@ from otterapi.codegen.emit import (
     build_endpoint_sink,
     build_endpoints_module_body,
 )
-from otterapi.codegen.utils import write_mod
+from otterapi.codegen.utils import ModuleWriter
 
 if TYPE_CHECKING:
     from otterapi.codegen.types import Endpoint, Type
@@ -730,6 +730,11 @@ class SplitModuleEmitter:
         self.format_output = format_output
         self.validate_output = validate_output
         self.http_module = http_module
+        self._writer = ModuleWriter(
+            format_code=format_output,
+            validate_code=validate_output,
+            http_module=http_module,
+        )
         self._emitted_modules: list[EmittedModule] = []
         self._typegen_types: dict[str, Type] = {}
 
@@ -907,13 +912,7 @@ class SplitModuleEmitter:
 
         file_path = UPath(file_path)
         file_path.parent.mkdir(parents=True, exist_ok=True)
-        write_mod(
-            body,
-            file_path,
-            format_code=self.format_output,
-            validate_code=self.validate_output,
-            http_module=self.http_module,
-        )
+        self._writer.write(body, file_path)
 
         return endpoint_names
 
@@ -983,13 +982,7 @@ class SplitModuleEmitter:
 
         init_path = UPath(dir_path) / '__init__.py'
         if body:
-            write_mod(
-                body,
-                init_path,
-                format_code=self.format_output,
-                validate_code=self.validate_output,
-                http_module=self.http_module,
-            )
+            self._writer.write(body, init_path)
         else:
             init_path.touch()
 
@@ -1125,13 +1118,7 @@ class SplitModuleEmitter:
         # Write __init__.py
         init_path = self.output_dir / '__init__.py'
         if body:
-            write_mod(
-                body,
-                init_path,
-                format_code=self.format_output,
-                validate_code=self.validate_output,
-                http_module=self.http_module,
-            )
+            self._writer.write(body, init_path)
 
     def _get_model_names(self) -> list[str]:
         """Get model names from the typegen_types."""

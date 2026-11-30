@@ -52,11 +52,11 @@ from otterapi.codegen.types import (
 )
 from otterapi.codegen.utils import (
     EXPORTED_ERROR_NAMES,
+    ModuleWriter,
     OpenAPIProcessor,
     is_url,
     sanitize_identifier,
     to_attribute_name,
-    write_mod,
 )
 from otterapi.config import DocumentConfig
 from otterapi.exceptions import (
@@ -264,6 +264,11 @@ class Codegen(OpenAPIProcessor):
         self.validate_output = validate_output
         self.generate_endpoints = generate_endpoints
         self.create_py_typed = create_py_typed
+        self._writer = ModuleWriter(
+            format_code=format_output,
+            validate_code=validate_output,
+            http_module=config.http_library,
+        )
 
     @property
     def _adapter(self):
@@ -456,13 +461,7 @@ class Codegen(OpenAPIProcessor):
             reexport_model_exclude_patterns=self.config.reexport_model_exclude_patterns,
             sink=sink,
         )
-        write_mod(
-            body,
-            path,
-            format_code=self.format_output,
-            validate_code=self.validate_output,
-            http_module=self.config.http_library,
-        )
+        self._writer.write(body, path)
         return set(names), [sink]
 
     def _generate_client_layout_file(
@@ -536,13 +535,7 @@ class Codegen(OpenAPIProcessor):
                 use_query=self.config.result_objects,
                 reserved_members=auth_members,
             )
-        write_mod(
-            body,
-            directory / '_clients.py',
-            format_code=self.format_output,
-            validate_code=self.validate_output,
-            http_module=self.config.http_library,
-        )
+        self._writer.write(body, directory / '_clients.py')
 
     def _resource_path_of(
         self, owner_of: dict[str, Endpoint]
@@ -796,13 +789,7 @@ class Codegen(OpenAPIProcessor):
             ),
         )
 
-        write_mod(
-            body,
-            path,
-            format_code=self.format_output,
-            validate_code=self.validate_output,
-            http_module=self.config.http_library,
-        )
+        self._writer.write(body, path)
 
     def generate(self):
         """Generate the client, leaving the output directory untouched on failure.
@@ -1081,13 +1068,7 @@ class Codegen(OpenAPIProcessor):
 
         # Write __init__.py
         init_path = directory / '__init__.py'
-        write_mod(
-            body,
-            init_path,
-            format_code=self.format_output,
-            validate_code=self.validate_output,
-            http_module=self.config.http_library,
-        )
+        self._writer.write(body, init_path)
 
     def _generate_split_endpoints(
         self,
@@ -1262,13 +1243,7 @@ class Codegen(OpenAPIProcessor):
 
         # Write _client.py (always regenerated)
         client_file = directory / '_client.py'
-        write_mod(
-            body,
-            client_file,
-            format_code=self.format_output,
-            validate_code=self.validate_output,
-            http_module=self.config.http_library,
-        )
+        self._writer.write(body, client_file)
         generated_files.append(f'{output_name}/_client.py')
 
         # Generate client.py stub (only if it doesn't exist)

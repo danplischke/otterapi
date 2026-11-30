@@ -414,6 +414,35 @@ def write_mod(
         f.write(file_content)
 
 
+@dataclass(frozen=True)
+class ModuleWriter:
+    """Configured module writer that binds format, validation, and HTTP-library options."""
+
+    format_code: bool = True
+    validate_code: bool = True
+    prune_imports: bool = True
+    http_module: str = HTTP_MODULE
+
+    def write(
+        self,
+        body: list[ast.stmt],
+        path: UPath | Path | str,
+        *,
+        prune_imports: bool | None = None,
+    ) -> None:
+        """Write an AST module body to ``path`` using the bound options."""
+        write_mod(
+            body,
+            path,
+            format_code=self.format_code,
+            validate_code=self.validate_code,
+            prune_imports=(
+                self.prune_imports if prune_imports is None else prune_imports
+            ),
+            http_module=self.http_module,
+        )
+
+
 @dataclass
 class OpenAPIProcessor:
     openapi: OpenAPI | None = None
