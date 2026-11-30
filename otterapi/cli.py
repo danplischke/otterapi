@@ -23,7 +23,6 @@ from otterapi.codegen.codegen import Codegen
 from otterapi.codegen.schema import SchemaLoader
 from otterapi.config import CodegenConfig, DocumentConfig, get_config
 from otterapi.exceptions import OtterAPIError, SchemaLoadError, SchemaValidationError
-from otterapi.openapi.constants import HTTP_METHODS
 
 console = Console()
 error_console = Console(stderr=True)
@@ -401,9 +400,7 @@ def _count_operations(paths) -> int:
     """Count HTTP operations defined across all paths in a schema."""
     operations = 0
     for path_item in paths.root.values():
-        for method in HTTP_METHODS:
-            if getattr(path_item, method, None):
-                operations += 1
+        operations += sum(1 for _ in path_item.operations())
     return operations
 
 
@@ -438,9 +435,8 @@ def _find_missing_operation_ids(paths) -> list[str]:
     """Return warnings for operations that are missing an operationId."""
     warnings: list[str] = []
     for path, path_item in paths.root.items():
-        for method in _WARNABLE_METHODS:
-            operation = getattr(path_item, method, None)
-            if operation and not operation.operationId:
+        for method, operation in path_item.operations():
+            if method in _WARNABLE_METHODS and not operation.operationId:
                 warnings.append(f'{method.upper()} {path}: Missing operationId')
     return warnings
 

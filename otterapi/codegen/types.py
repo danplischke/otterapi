@@ -1207,6 +1207,10 @@ class TypeGenerator(OpenAPIProcessor):
         """
         assert schema.discriminator is not None
         prop_name = schema.discriminator.propertyName
+        if prop_name is None:
+            # 3.2 lets a discriminator rely on ``defaultMapping`` alone; there
+            # is no tag property to pin, so pydantic cannot dispatch on it.
+            return False
         variants = schema.anyOf or schema.oneOf or []
         for variant in variants:
             resolved, _ = self._resolve_reference(variant)
@@ -1243,9 +1247,9 @@ class TypeGenerator(OpenAPIProcessor):
             if union.discriminator is None or not (union.oneOf or union.anyOf):
                 continue
             try:
-                if not self._discriminator_is_literal(union):
-                    continue
                 prop = union.discriminator.propertyName
+                if prop is None or not self._discriminator_is_literal(union):
+                    continue
                 for variant in union.oneOf or union.anyOf or []:
                     resolved, _ = self._resolve_reference(variant)
                     disc_prop = cast('Schema', (resolved.properties or {})[prop])

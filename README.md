@@ -8,7 +8,7 @@
 
 - **Type-Safe Code Generation** - Generates Pydantic models and fully typed endpoint functions
 - **Sync & Async Support** - Generate both synchronous and asynchronous API clients
-- **OpenAPI 3.x Support** - Full support for OpenAPI 3.0, 3.1, and 3.2 specifications
+- **OpenAPI 3.x Support** - Full support for OpenAPI 3.0, 3.1, and 3.2 specifications, including 3.2's `QUERY` method, `additionalOperations` and form-encoded `in: querystring` parameters
 - **Strict or Lenient Validation** - Fail fast on malformed specs, or drop stray fields with `--lenient` (vendor `x-*` extensions always preserved)
 - **Module Splitting** - Organize large APIs into multiple organized files
 - **Pagination** - Auto-detect or configure offset, cursor and page pagination, in the query string or the request body
