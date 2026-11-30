@@ -730,13 +730,17 @@ class SplitModuleEmitter:
         self.format_output = format_output
         self.validate_output = validate_output
         self.http_module = http_module
-        self._writer = ModuleWriter(
-            format_code=format_output,
-            validate_code=validate_output,
-            http_module=http_module,
-        )
         self._emitted_modules: list[EmittedModule] = []
         self._typegen_types: dict[str, Type] = {}
+
+    @property
+    def _writer(self) -> ModuleWriter:
+        """Module writer bound to the current format, validation, and HTTP options."""
+        return ModuleWriter(
+            format_code=self.format_output,
+            validate_code=self.validate_output,
+            http_module=self.http_module,
+        )
 
     def emit(
         self,

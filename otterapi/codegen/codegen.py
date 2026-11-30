@@ -264,10 +264,14 @@ class Codegen(OpenAPIProcessor):
         self.validate_output = validate_output
         self.generate_endpoints = generate_endpoints
         self.create_py_typed = create_py_typed
-        self._writer = ModuleWriter(
-            format_code=format_output,
-            validate_code=validate_output,
-            http_module=config.http_library,
+
+    @property
+    def _writer(self) -> ModuleWriter:
+        """Module writer bound to the current format, validation, and HTTP options."""
+        return ModuleWriter(
+            format_code=self.format_output,
+            validate_code=self.validate_output,
+            http_module=self.config.http_library,
         )
 
     @property

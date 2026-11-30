@@ -894,9 +894,9 @@ def build_resource_client_module_body(
     directly on the client. Methods keep their function's name unless
     ``method_name_of`` carries a name the spec declares (see
     :func:`_method_name`). ``module_of`` (split mode) routes each method to
-    its function's real module. ``owner_of`` and ``sink_imports`` are the
-    endpoint sink's ``owners`` and collected imports (see
-    :func:`build_client_module_body`).
+    its function's real module. ``owner_of``, ``variant_of``, and
+    ``sink_imports`` are the endpoint sink's ``owners``, structured ``variants``,
+    and collected imports (see :func:`build_client_module_body`).
     """
     owner_of = owner_of or {}
     resource_path_of = _sanitize_resource_paths(resource_path_of)

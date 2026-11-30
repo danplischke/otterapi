@@ -173,7 +173,6 @@ class OperationExtractor:
                 is_json_media_type(selected_content_type)
                 and selected_media_type.schema_ is not None
             ):
-                assert self.typegen is not None
                 response_type = self.typegen.schema_to_type(
                     selected_media_type.schema_,
                     base_name=f'{sanitize_identifier(operation.operationId or "")}Response',
@@ -384,7 +383,6 @@ class OperationExtractor:
             )
             return None
 
-        assert self.typegen is not None
         fields = self._collect_model_fields(body_type.name, set())
         if not fields:
             logger.warning(
@@ -404,7 +402,6 @@ class OperationExtractor:
         can live on a base.  Missing those would emit a client that cannot
         satisfy its own model, failing at validation time rather than here.
         """
-        assert self.typegen is not None
         if not model_name or model_name in seen:
             return []
         seen.add(model_name)
@@ -449,12 +446,10 @@ class OperationExtractor:
         style, explode = _resolve_param_serialization(param)
 
         if param.schema_ is not None:
-            assert self.typegen is not None
             param_type = self.typegen.schema_to_type(param.schema_)
         elif param.content:
             content_type, media = next(iter(param.content.items()))
             if media.schema_ is not None:
-                assert self.typegen is not None
                 param_type = self.typegen.schema_to_type(media.schema_)
             if is_json_media_type(content_type):
                 style, explode = 'json', False
@@ -499,7 +494,6 @@ class OperationExtractor:
             )
             return None
 
-        assert self.typegen is not None
         return Parameter(
             name=param.name,
             name_sanitized=sanitize_parameter_field_name(param.name),
@@ -536,7 +530,6 @@ class OperationExtractor:
 
         body_type = None
         if selected_media_type.schema_ is not None:
-            assert self.typegen is not None
             body_type = self.typegen.schema_to_type(
                 selected_media_type.schema_,
                 base_name=f'{sanitize_identifier(operation.operationId or "")}RequestBody',
