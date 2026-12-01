@@ -260,6 +260,7 @@ class Codegen(OpenAPIProcessor):
         self.openapi: OpenAPIv3_2 | None = None
         self.typegen: TypeGenerator | None = None
         self._cached_adapter: Any = None
+        self._cached_extractor: Any = None
         self._schema_loader = schema_loader or SchemaLoader(lenient=lenient)
         self.format_output = format_output
         self.validate_output = validate_output
@@ -315,19 +316,34 @@ class Codegen(OpenAPIProcessor):
         )
 
     def _operation_extractor(self):
-        """Return an OperationExtractor bound to the loaded document and typegen."""
+        """Return an OperationExtractor bound to the loaded document and typegen.
+
+        Built once and reused, like ``_adapter``: it is only rebuilt when the
+        document, type generator or config it was bound to has been replaced
+        (a reload, or a test swapping one in).
+        """
         from otterapi.codegen._operations import OperationExtractor
 
         if self.typegen is None:
             raise RuntimeError(
                 'TypeGenerator is not initialized; call _load_schema() first.'
             )
-        return OperationExtractor(
-            config=self.config,
-            adapter=self._adapter,
-            resolver=self._schema_resolver(),
-            typegen=self.typegen,
-        )
+        adapter = self._adapter
+        cached = self._cached_extractor
+        if (
+            cached is None
+            or cached.adapter is not adapter
+            or cached.typegen is not self.typegen
+            or cached.config is not self.config
+        ):
+            cached = OperationExtractor(
+                config=self.config,
+                adapter=adapter,
+                resolver=self._schema_resolver(),
+                typegen=self.typegen,
+            )
+            self._cached_extractor = cached
+        return cached
 
     def _extract_response_info(self, operation: Operation) -> dict[int, ResponseInfo]:
         return self._operation_extractor()._extract_response_info(operation)
