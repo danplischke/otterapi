@@ -519,30 +519,44 @@ def format_path_param(
         payload = mapping if mapping is not None else value
         return _quote(json.dumps(payload, default=_json_default))
 
+    # Exploded label/matrix values repeat the style's own separator per item
+    # (``.a.b`` / ``;id=a;id=b``) instead of joining with commas.
+    sep = ','
+    if explode and style == 'label':
+        sep = '.'
+    elif explode and style == 'matrix':
+        sep = ';'
+    prefix = f'{name}=' if style == 'matrix' and name else ''
+
     if isinstance(value, (Enum, str, bytes, bytearray)):
-        rendered = _quote(_scalar(value))
+        rendered = prefix + _quote(_scalar(value))
     else:
         mapping = _as_mapping(value)
         if mapping is not None:
             items = [(str(k), v) for k, v in mapping.items() if v is not None]
             if explode:
-                rendered = ','.join(
+                # Exploded objects name each key, so the parameter name is dropped.
+                rendered = sep.join(
                     f'{_quote(k)}={_quote(_scalar(v))}' for k, v in items
                 )
             else:
                 flat: list[str] = []
                 for key, val in items:
                     flat.extend((_quote(key), _quote(_scalar(val))))
-                rendered = ','.join(flat)
+                rendered = prefix + ','.join(flat)
         elif _is_sequence(value):
-            rendered = ','.join(_quote(_scalar(v)) for v in value if v is not None)
+            parts = [_quote(_scalar(v)) for v in value if v is not None]
+            if explode and style == 'matrix':
+                rendered = sep.join(prefix + p for p in parts)
+            else:
+                rendered = prefix + sep.join(parts)
         else:
-            rendered = _quote(_scalar(value))
+            rendered = prefix + _quote(_scalar(value))
 
     if style == 'label':
         result = f'.{rendered}'
     elif style == 'matrix':
-        result = f';{name}={rendered}' if name else f';{rendered}'
+        result = f';{rendered}'
     else:
         result = rendered
     # quote() leaves '.' alone (it is unreserved), so these would be resolved as
