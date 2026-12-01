@@ -66,10 +66,7 @@ from otterapi.exceptions import (
     SchemaValidationError,
     UnsupportedFeatureError,
 )
-from otterapi.openapi.v3_2.v3_2 import (
-    OpenAPI as OpenAPIv3_2,
-    Operation,
-)
+from otterapi.openapi import OpenAPI, Operation
 
 logger = logging.getLogger(__name__)
 
@@ -257,7 +254,7 @@ class Codegen(OpenAPIProcessor):
         """
         super().__init__(None)
         self.config = config
-        self.openapi: OpenAPIv3_2 | None = None
+        self.openapi: OpenAPI | None = None
         self.typegen: TypeGenerator | None = None
         self._cached_adapter: Any = None
         self._cached_extractor: Any = None

@@ -5,9 +5,16 @@ from pydantic import Discriminator, RootModel, Tag
 from otterapi.openapi.v2 import Swagger
 from otterapi.openapi.v3 import OpenAPI as OpenAPIv3_0
 from otterapi.openapi.v3_1 import OpenAPI as OpenAPIv3_1
-from otterapi.openapi.v3_2 import OpenAPI as OpenAPIv3_2
+from otterapi.openapi.v3_2 import OpenAPI as OpenAPIv3_2, Operation
+
+# Every input version is upgraded to the newest model before code generation.
+# Code that only consumes that upgraded document imports it from here, so it
+# does not hard-code which version module is currently the newest.
+OpenAPI = OpenAPIv3_2
 
 __all__ = [
+    'OpenAPI',
+    'Operation',
     'UniversalOpenAPI',
 ]
 
