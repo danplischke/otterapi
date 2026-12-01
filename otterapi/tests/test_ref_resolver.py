@@ -519,3 +519,38 @@ def test_nested_pointer_alias_is_not_emitted_under_a_pointer_token(tmp_path):
     assert not hasattr(pkg.models, 'user')
     assert not hasattr(pkg.models, '_0')
     assert not {'user', '_0'} & set(pkg.models.__all__)
+
+
+@pytest.mark.parametrize('query_first', [True, False])
+def test_same_param_name_in_two_locations_names_models_by_location(
+    tmp_path, query_first
+):
+    from otterapi.tests.helpers import generate_package
+
+    params = [
+        {'name': 'filter', 'in': 'query', 'schema': _obj('q')},
+        {'name': 'filter', 'in': 'header', 'schema': _obj('h')},
+        {'name': 'solo', 'in': 'query', 'schema': _obj('s')},
+    ]
+    if not query_first:
+        params[:2] = params[1::-1]
+    spec = {
+        'openapi': '3.1.0',
+        'info': {'title': 'T', 'version': '1'},
+        'paths': {
+            '/a': {
+                'get': {
+                    'operationId': 'getA',
+                    'parameters': params,
+                    'responses': {'200': {'description': 'ok'}},
+                }
+            }
+        },
+    }
+    pkg = generate_package(
+        tmp_path, f'locnames_{query_first}', spec, base_url='https://x.test'
+    )
+    assert set(pkg.models.GetAQueryFilterParam.model_fields) == {'q'}
+    assert set(pkg.models.GetAHeaderFilterParam.model_fields) == {'h'}
+    assert set(pkg.models.GetASoloParam.model_fields) == {'s'}
+    assert not hasattr(pkg.models, 'GetAFilterParam')
