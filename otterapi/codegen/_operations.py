@@ -123,18 +123,23 @@ def _pascal(name: str) -> str:
     return capitalize(sanitize_identifier(name, escape_keywords=False))
 
 
-def _parameter_model_name(param_or_ref: Any, owner: str, param_name: str) -> str:
+def _parameter_model_name(
+    param_or_ref: Any, owner: str, param_name: str, location: str | None = None
+) -> str:
     """Model name for a parameter's inline object schema.
 
     Derived from the parameter itself rather than the order schemas are met
     in, so adding a schema never renames another: ``{Owner}{Param}Param``,
     where the owner is the operation's function name (or the path, for a
     path-level parameter), or ``{Component}Param`` for a
-    ``#/components/parameters`` reference shared between operations.
+    ``#/components/parameters`` reference shared between operations. When one
+    name occurs in several locations of an operation, ``location`` is included
+    (``{Owner}{Location}{Param}Param``) so the names do not depend on order.
     """
     if isinstance(param_or_ref, Reference):
         return f'{_pascal(param_or_ref.ref.rsplit("/", 1)[-1])}Param'
-    return f'{_pascal(owner)}{_pascal(param_name)}Param'
+    where = _pascal(location) if location else ''
+    return f'{_pascal(owner)}{where}{_pascal(param_name)}Param'
 
 
 class OperationExtractor:
@@ -354,36 +359,39 @@ class OperationExtractor:
         """
         op_name = fn_name or operation.operationId or ''
 
-        # Merge path-level and operation-level parameters
-        # Operation parameters override path-level parameters with same name+location
-        all_params = []
-        param_keys_seen = set()  # Track (name, location) to handle overrides
-
-        # First, add operation-level parameters (they take precedence)
+        # Operation-level parameters take precedence; path-level ones are
+        # added unless overridden.
+        candidates: list[tuple[Any, OpenAPIParameter, str]] = []
+        param_keys_seen: set[tuple[str, str]] = set()
         for param_or_ref in operation.parameters or []:
             param = self.resolver.resolve_parameter(param_or_ref)
             if param is None:
                 continue
+            candidates.append((param_or_ref, param, op_name))
+            param_keys_seen.add((param.name, param.in_))
+        for param_or_ref in path_item_parameters or []:
+            param = self.resolver.resolve_parameter(param_or_ref)
+            if param is not None and (param.name, param.in_) not in param_keys_seen:
+                candidates.append((param_or_ref, param, path))
 
+        locations_by_name: dict[str, set[str]] = {}
+        for _, param, _ in candidates:
+            locations_by_name.setdefault(param.name, set()).add(param.in_)
+
+        all_params: list[Parameter] = []
+        for param_or_ref, param, owner in candidates:
+            ambiguous = len(locations_by_name[param.name]) > 1
             built = self._build_parameter(
-                param, _parameter_model_name(param_or_ref, op_name, param.name)
+                param,
+                _parameter_model_name(
+                    param_or_ref,
+                    owner,
+                    param.name,
+                    param.in_ if ambiguous else None,
+                ),
             )
             if built is not None:
                 all_params.append(built)
-            param_keys_seen.add((param.name, param.in_))
-
-        # Then, add path-level parameters that weren't overridden
-        for param_or_ref in path_item_parameters or []:
-            param = self.resolver.resolve_parameter(param_or_ref)
-            if param is None:
-                continue
-
-            if (param.name, param.in_) not in param_keys_seen:
-                built = self._build_parameter(
-                    param, _parameter_model_name(param_or_ref, path, param.name)
-                )
-                if built is not None:
-                    all_params.append(built)
 
         # Distinct OpenAPI parameters can map to the same Python identifier
         # (e.g. a query and header of the same name, or "user id" and
@@ -486,11 +494,15 @@ class OperationExtractor:
         style, explode = _resolve_param_serialization(param)
 
         if param.schema_ is not None:
-            param_type = self.typegen.schema_to_type(param.schema_, name=model_name)
+            param_type = self.typegen.schema_to_type(
+                param.schema_, fallback_name=model_name
+            )
         elif param.content:
             content_type, media = next(iter(param.content.items()))
             if media.schema_ is not None:
-                param_type = self.typegen.schema_to_type(media.schema_, name=model_name)
+                param_type = self.typegen.schema_to_type(
+                    media.schema_, fallback_name=model_name
+                )
             if is_json_media_type(content_type):
                 style, explode = 'json', False
 
@@ -541,7 +553,7 @@ class OperationExtractor:
             name_sanitized=sanitize_parameter_field_name(param.name),
             location='query',
             required=param.required or False,
-            type=self.typegen.schema_to_type(form_schema, name=model_name),
+            type=self.typegen.schema_to_type(form_schema, fallback_name=model_name),
             description=param.description,
             style='form',
             explode=True,

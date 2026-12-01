@@ -11,12 +11,14 @@ fixes can't be worked around by staying on a 3.0 spec.
 from __future__ import annotations
 
 import ast
+import importlib
 
 from pydantic import TypeAdapter
 
 from otterapi.codegen.types import TypeGenerator
 from otterapi.openapi import UniversalOpenAPI
 from otterapi.openapi.v3_2.v3_2 import OpenAPI
+from otterapi.tests.helpers import generate_package
 
 
 def _typegen_from(spec: dict) -> TypeGenerator:
@@ -135,14 +137,9 @@ class TestNullableUpgrade:
 class TestNullableWithoutTypeDoesNotCrash:
     """``nullable: true`` without a primitive ``type`` must not crash.
 
-    v3.0 allows it; the upgrader promotes it to ``type: [null]``, and the
-    TypeGenerator has to cope with that edge case.
-
-    Known cosmetic wart: the resulting annotation is spelled
-    ``None | None | None`` (equivalent to ``None`` at type-check time).
-    Not a correctness bug -- just aesthetically noisy -- so we assert
-    the crash-safety guarantee here and leave the normalization for a
-    future pass.
+    v3.0 allows it. A bare ``{nullable: true}`` stays type-less (so ``Any``);
+    with a composition the upgrader promotes it to ``type: [null]`` and the
+    TypeGenerator wraps the composition ``| None``.
     """
 
     def test_nullable_without_type_upgrades_cleanly(self):
@@ -176,6 +173,24 @@ class TestNullableWithoutTypeDoesNotCrash:
             if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
         }
         assert field_names == {'id', 'maybe'}
+
+    def test_bare_nullable_accepts_any_value(self):
+        """``{nullable: true}`` alone allows any value, not only ``null``."""
+        spec = {
+            'openapi': '3.0.0',
+            'info': {'title': 'test', 'version': '1.0.0'},
+            'paths': {},
+            'components': {
+                'schemas': {
+                    'User': {
+                        'type': 'object',
+                        'properties': {'maybe': {'nullable': True}},
+                    },
+                },
+            },
+        }
+        source = _emit_user(spec)
+        assert 'maybe: Any' in source
 
 
 class TestV2NullableArrayItems:
@@ -258,3 +273,67 @@ class TestNullableComposition:
         )
         assert 'any: Pet | str | None' in source
         assert 'typed: Pet | str | None' in source
+
+
+class TestAllOfBaseReusesBuiltModel:
+    """An ``allOf`` ``$ref`` base must reuse the already-built model.
+
+    Rebuilding it gave a second build whose nullable-union field came out
+    differently, so the copy was registered as ``BA`` and ``B`` subclassed it
+    instead of ``A`` (seen on Airflow's ``DAGDetail``/``DAG``).
+    """
+
+    def test_allof_ref_base_is_the_cached_model(self, tmp_path):
+        def op(name: str) -> dict:
+            response = {
+                '200': {
+                    'description': 'ok',
+                    'content': {
+                        'application/json': {
+                            'schema': {'$ref': f'#/components/schemas/{name}'}
+                        }
+                    },
+                }
+            }
+            return {'get': {'operationId': f'get{name}', 'responses': response}}
+
+        spec = {
+            'openapi': '3.0.0',
+            'info': {'title': 'allof base', 'version': '1.0.0'},
+            'servers': [{'url': 'https://example.com'}],
+            'paths': {'/a': op('A'), '/b': op('B')},
+            'components': {
+                'schemas': {
+                    'A': {
+                        'type': 'object',
+                        'properties': {'s': {'$ref': '#/components/schemas/S'}},
+                    },
+                    'B': {
+                        'allOf': [
+                            {'$ref': '#/components/schemas/A'},
+                            {
+                                'type': 'object',
+                                'properties': {'extra': {'type': 'string'}},
+                            },
+                        ]
+                    },
+                    'S': {
+                        'nullable': True,
+                        'anyOf': [
+                            {'$ref': '#/components/schemas/N'},
+                            {'$ref': '#/components/schemas/M'},
+                        ],
+                    },
+                    'N': {
+                        'type': 'object',
+                        'nullable': True,
+                        'properties': {'n': {'type': 'string'}},
+                    },
+                    'M': {'type': 'object', 'properties': {'m': {'type': 'string'}}},
+                }
+            },
+        }
+        generate_package(tmp_path, 'allof_base_pkg', spec)
+        models = importlib.import_module('allof_base_pkg.models')
+        assert not hasattr(models, 'BA')
+        assert issubclass(models.B, models.A)

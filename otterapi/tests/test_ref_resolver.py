@@ -171,6 +171,8 @@ class TestSchemaResolverChainingAndCycles:
             ('properties/id', 'number', 'OrderId'),
             ('allOf/0', 'object', 'OrderAllOf0'),
             ('properties/a~1b', 'null', 'OrderAB'),
+            ('properties/a%2Fb', 'null', 'OrderAB'),
+            ('properties/c%7E01d', 'null', 'OrderC1d'),
         ],
     )
     def test_resolves_pointers_into_a_component_schema(
@@ -178,7 +180,11 @@ class TestSchemaResolverChainingAndCycles:
     ):
         order = Schema(
             type='object',
-            properties={'id': Schema(type='number'), 'a/b': Schema(type='null')},
+            properties={
+                'id': Schema(type='number'),
+                'a/b': Schema(type='null'),
+                'c~1d': Schema(type='null'),
+            },
             allOf=[Schema(type='object')],
             definitions={
                 'lineItem': Schema(
@@ -195,7 +201,14 @@ class TestSchemaResolverChainingAndCycles:
 
     @pytest.mark.parametrize(
         'pointer',
-        ['definitions/missing', 'properties/id/items', 'allOf/3', 'notAKeyword/x'],
+        [
+            'definitions/missing',
+            'properties/id/items',
+            'allOf/3',
+            'allOf/00',
+            'allOf/\u00b2',
+            'notAKeyword/x',
+        ],
     )
     def test_rejects_unresolvable_component_subpointer(self, pointer):
         order = Schema(
@@ -382,3 +395,219 @@ def test_refs_into_component_definitions_generate(tmp_path):
     order = pkg.models.Order.model_validate({'lines': [{'sku': 'a'}], 'status': 'open'})
     assert isinstance(order.lines[0], pkg.models.OrderOrderLine)
     assert order.lines[0].sku == 'a'
+
+
+def _returned_fields(tmp_path, package: str, spec: dict) -> dict[str, set[str]]:
+    """Map each generated endpoint to the field names of the model it returns."""
+    import importlib
+
+    from otterapi.tests.helpers import generate_package
+
+    generate_package(tmp_path, package, spec, base_url='https://x.test')
+    models = importlib.import_module(f'{package}.models')
+    endpoints = importlib.import_module(f'{package}.endpoints')
+    result = {}
+    for fn in endpoints.__all__:
+        if fn.startswith('async_'):
+            continue
+        annotation = getattr(endpoints, fn).__annotations__['return']
+        result[fn] = set(getattr(models, annotation).model_fields)
+    return result
+
+
+def _returning(*refs: str, params: dict | None = None) -> dict:
+    paths = {}
+    for i, ref in enumerate(refs):
+        op = {
+            'operationId': f'get{chr(ord("A") + i)}',
+            'responses': {
+                '200': {
+                    'description': 'ok',
+                    'content': {'application/json': {'schema': {'$ref': ref}}},
+                }
+            },
+        }
+        if params and i in params:
+            op['parameters'] = params[i]
+        paths[f'/{i}'] = {'get': op}
+    return paths
+
+
+def _obj(*props: str, **extra) -> dict:
+    return {
+        'type': 'object',
+        'properties': {p: {'type': 'string'} for p in props},
+        **extra,
+    }
+
+
+@pytest.mark.parametrize('nested_first', [True, False])
+def test_nested_pointer_model_does_not_take_a_component_name(tmp_path, nested_first):
+    """``Order/properties/lineItem`` and component ``OrderLineItem`` stay apart."""
+    nested = '#/components/schemas/Order/properties/lineItem'
+    component = '#/components/schemas/OrderLineItem'
+    refs = (nested, component) if nested_first else (component, nested)
+    spec = {
+        'openapi': '3.1.0',
+        'info': {'title': 'T', 'version': '1'},
+        'paths': _returning(*refs),
+        'components': {
+            'schemas': {
+                'OrderLineItem': _obj('sku'),
+                'Order': {
+                    'type': 'object',
+                    'properties': {'lineItem': _obj('qty')},
+                },
+            }
+        },
+    }
+    fields = _returned_fields(tmp_path, f'nested_{nested_first}', spec)
+    by_ref = dict(zip(refs, (fields['get_a'], fields['get_b'])))
+    assert by_ref == {nested: {'qty'}, component: {'sku'}}
+
+
+@pytest.mark.parametrize('nested_first', [True, False])
+def test_definition_named_like_a_component_stays_distinct(tmp_path, nested_first):
+    nested = '#/components/schemas/Order/definitions/Address'
+    component = '#/components/schemas/Address'
+    refs = (nested, component) if nested_first else (component, nested)
+    spec = {
+        'openapi': '3.1.0',
+        'info': {'title': 'T', 'version': '1'},
+        'paths': _returning(*refs),
+        'components': {
+            'schemas': {
+                'Address': _obj('street'),
+                'Order': _obj('id', definitions={'Address': _obj('zip')}),
+            }
+        },
+    }
+    fields = _returned_fields(tmp_path, f'defs_{nested_first}', spec)
+    by_ref = dict(zip(refs, (fields['get_a'], fields['get_b'])))
+    assert by_ref == {nested: {'zip'}, component: {'street'}}
+
+
+def test_component_keeps_its_name_over_a_parameter_model(tmp_path):
+    """An inline ``filter`` param on getA must not take ``GetAFilterParam``."""
+    import importlib
+
+    spec = {
+        'openapi': '3.1.0',
+        'info': {'title': 'T', 'version': '1'},
+        'paths': _returning(
+            '#/components/schemas/GetAFilterParam',
+            params={0: [{'name': 'filter', 'in': 'query', 'schema': _obj('q')}]},
+        ),
+        'components': {
+            'schemas': {
+                'GetAFilterParam': {
+                    'type': 'object',
+                    'properties': {'component': {'type': 'integer'}},
+                }
+            }
+        },
+    }
+    fields = _returned_fields(tmp_path, 'param_vs_component', spec)
+    assert fields == {'get_a': {'component'}}
+    models = importlib.import_module('param_vs_component.models')
+    assert set(models.GetAFilterParam.model_fields) == {'component'}
+
+
+@pytest.mark.parametrize(
+    'decoration', [{'description': 'a pet'}, {'nullable': True}], ids=['desc', 'null']
+)
+def test_allof_alias_param_collapses_to_the_referenced_type(tmp_path, decoration):
+    spec = {
+        'openapi': '3.0.3',
+        'info': {'title': 'T', 'version': '1'},
+        'paths': {
+            '/a': {
+                'get': {
+                    'operationId': 'getA',
+                    'parameters': [
+                        {
+                            'name': 'filter',
+                            'in': 'query',
+                            'schema': {
+                                'allOf': [{'$ref': '#/components/schemas/Pet'}],
+                                **decoration,
+                            },
+                        }
+                    ],
+                    'responses': {'200': {'description': 'ok'}},
+                }
+            }
+        },
+        'components': {'schemas': {'Pet': _obj('name')}},
+    }
+    from otterapi.tests.helpers import generate_package
+
+    pkg = generate_package(
+        tmp_path,
+        f'allof_param_{next(iter(decoration))}',
+        spec,
+        base_url='https://x.test',
+    )
+    assert not hasattr(pkg.models, 'GetAFilterParam')
+
+
+def test_nested_pointer_alias_is_not_emitted_under_a_pointer_token(tmp_path):
+    spec = {
+        'openapi': '3.1.0',
+        'info': {'title': 'T', 'version': '1'},
+        'paths': _returning(
+            '#/components/schemas/Order/properties/user',
+            '#/components/schemas/Order/allOf/0',
+        ),
+        'components': {
+            'schemas': {
+                'User': _obj('name'),
+                'Base': _obj('id'),
+                'Order': {
+                    'allOf': [{'$ref': '#/components/schemas/Base'}],
+                    'properties': {'user': {'$ref': '#/components/schemas/User'}},
+                },
+            }
+        },
+    }
+    from otterapi.tests.helpers import generate_package
+
+    pkg = generate_package(tmp_path, 'nested_alias', spec, base_url='https://x.test')
+    assert not hasattr(pkg.models, 'user')
+    assert not hasattr(pkg.models, '_0')
+    assert not {'user', '_0'} & set(pkg.models.__all__)
+
+
+@pytest.mark.parametrize('query_first', [True, False])
+def test_same_param_name_in_two_locations_names_models_by_location(
+    tmp_path, query_first
+):
+    from otterapi.tests.helpers import generate_package
+
+    params = [
+        {'name': 'filter', 'in': 'query', 'schema': _obj('q')},
+        {'name': 'filter', 'in': 'header', 'schema': _obj('h')},
+        {'name': 'solo', 'in': 'query', 'schema': _obj('s')},
+    ]
+    if not query_first:
+        params[:2] = params[1::-1]
+    spec = {
+        'openapi': '3.1.0',
+        'info': {'title': 'T', 'version': '1'},
+        'paths': {
+            '/a': {
+                'get': {
+                    'operationId': 'getA',
+                    'parameters': params,
+                    'responses': {'200': {'description': 'ok'}},
+                }
+            }
+        },
+    }
+    pkg = generate_package(
+        tmp_path, f'locnames_{query_first}', spec, base_url='https://x.test'
+    )
+    assert set(pkg.models.GetAQueryFilterParam.model_fields) == {'q'}
+    assert set(pkg.models.GetAHeaderFilterParam.model_fields) == {'h'}
+    assert set(pkg.models.GetASoloParam.model_fields) == {'s'}
+    assert not hasattr(pkg.models, 'GetAFilterParam')

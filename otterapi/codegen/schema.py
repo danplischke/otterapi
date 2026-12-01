@@ -9,9 +9,10 @@ This module provides utilities for:
 import functools
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import httpx2
 import yaml
@@ -284,17 +285,15 @@ class SchemaLoader:
         current = obj
 
         for part in parts:
-            part = part.replace('~1', '/').replace('~0', '~')
+            part = _unescape_pointer_token(part)
             if isinstance(current, dict):
                 if part not in current:
                     raise ValueError(f'JSON pointer path not found: {pointer}')
                 current = current[part]
             elif isinstance(current, list):
-                try:
-                    index = int(part)
-                    current = current[index]
-                except (ValueError, IndexError):
+                if not _ARRAY_INDEX.fullmatch(part) or int(part) >= len(current):
                     raise ValueError(f'JSON pointer path not found: {pointer}')
+                current = current[int(part)]
             else:
                 raise ValueError(f'JSON pointer path not found: {pointer}')
 
@@ -379,8 +378,15 @@ class SchemaLoader:
 
 
 def _unescape_pointer_token(token: str) -> str:
-    """Decode a JSON Pointer reference token (RFC 6901: ``~1`` is ``/``, ``~0`` is ``~``)."""
-    return token.replace('~1', '/').replace('~0', '~')
+    """Decode a JSON Pointer reference token.
+
+    A URI fragment is percent-decoded first, then RFC 6901 applies
+    (``~1`` is ``/``, ``~0`` is ``~``).
+    """
+    return unquote(token).replace('~1', '/').replace('~0', '~')
+
+
+_ARRAY_INDEX = re.compile(r'(0|[1-9][0-9]*)')
 
 
 @functools.cache
@@ -700,7 +706,11 @@ class SchemaResolver:
                 name_parts.append(capitalize(key))
             elif isinstance(current, list):
                 index = next(it, None)
-                if index is None or not index.isdigit() or int(index) >= len(current):
+                if (
+                    index is None
+                    or not _ARRAY_INDEX.fullmatch(index)
+                    or int(index) >= len(current)
+                ):
                     raise fail(f'{keyword!r} has no item {index!r}')
                 current = current[int(index)]
                 name_parts.extend((capitalize(keyword), index))

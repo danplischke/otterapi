@@ -283,6 +283,18 @@ class _V3ToV31Upgrader:
             return type_3_1
 
         if schema.nullable:
+            if not (
+                schema.allOf
+                or schema.anyOf
+                or schema.oneOf
+                or schema.properties
+                or isinstance(schema.additionalProperties, (Schema, Reference))
+                or schema.items
+                or schema.enum
+            ):
+                # A bare ``nullable: true`` already accepts any value; folding it
+                # into ``type: [null]`` would narrow it to "null only".
+                return None
             # nullable without type - preserve nullable semantics for composition schemas
             warnings.add('nullable_without_type')
             return [openapi_v3_1.Type.null]

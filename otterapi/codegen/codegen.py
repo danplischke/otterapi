@@ -7,7 +7,9 @@ of Python client code from OpenAPI specifications.
 import ast
 import logging
 import os
+from collections.abc import Callable
 from importlib.resources import files
+from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import urljoin
 
@@ -99,44 +101,73 @@ def _restore_directory(
     """Put *directory* back the way it was before generation started.
 
     Best-effort: a failure here must not mask the generation error that
-    triggered the rollback, so cleanup problems are logged rather than raised.
+    triggered the rollback, and one stubborn file must not stop the rest from
+    being restored, so each file is handled on its own and every failure is
+    collected into a single warning.
     """
-    try:
-        if not existed:
-            if directory.exists():
-                _remove_tree(directory)
-            return
+    failures: list[str] = []
 
+    def attempt(action: Callable[[], object], path: UPath) -> None:
+        try:
+            action()
+        except OSError as exc:
+            failures.append(f'{path}: {exc}')
+
+    if not existed:
+        if directory.exists():
+            _remove_tree(directory, failures)
+    else:
+        # Restore first, so a failure while cleaning up leaves the user's
+        # files in place rather than deleted.
+        for relative, content in (snapshot or {}).items():
+            target = directory / relative
+
+            def restore(target: UPath = target, content: bytes = content) -> None:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+
+            attempt(restore, target)
+
+        kept = set(snapshot or {})
+        kept_dirs = {
+            str(parent)
+            for relative in kept
+            for parent in PurePosixPath(relative).parents
+        }
         for path in list(directory.rglob('*')):
-            if path.is_file():
-                path.unlink()
+            relative = path.relative_to(directory).as_posix()
+            if path.is_file() and relative not in kept:
+                attempt(path.unlink, path)
         for path in sorted(
             (p for p in directory.rglob('*') if p.is_dir()),
             key=lambda p: len(p.parts),
             reverse=True,
         ):
-            path.rmdir()
+            if path.relative_to(directory).as_posix() not in kept_dirs:
+                attempt(path.rmdir, path)
 
-        for relative, content in (snapshot or {}).items():
-            target = directory / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content)
-    except OSError as exc:  # pragma: no cover - depends on filesystem state
+    if failures:
         logger.warning(
             'Could not fully roll back %s after a failed generation: %s',
             directory,
-            exc,
+            '; '.join(failures),
         )
 
 
-def _remove_tree(directory: UPath) -> None:
-    """Delete *directory* and everything under it."""
+def _remove_tree(directory: UPath, failures: list[str]) -> None:
+    """Delete *directory* and everything under it, noting what could not go."""
     for path in sorted(directory.rglob('*'), key=lambda p: len(p.parts), reverse=True):
-        if path.is_file():
-            path.unlink()
-        else:
-            path.rmdir()
-    directory.rmdir()
+        try:
+            if path.is_file():
+                path.unlink()
+            else:
+                path.rmdir()
+        except OSError as exc:
+            failures.append(f'{path}: {exc}')
+    try:
+        directory.rmdir()
+    except OSError as exc:
+        failures.append(f'{directory}: {exc}')
 
 
 def _topo_sort_by_base_classes(
@@ -867,7 +898,11 @@ class Codegen(OpenAPIProcessor):
         # Snapshot rather than generate-then-swap: client.py is deliberately
         # preserved across runs, as is anything else the user keeps in the
         # output directory, and a swap would discard both.
-        snapshot = _snapshot_directory(directory) if existed else None
+        try:
+            snapshot = _snapshot_directory(directory) if existed else None
+        except OSError as exc:
+            path = str(exc.filename) if exc.filename else str(directory)
+            raise OutputError(path, cause=exc) from exc
 
         try:
             return self._generate_into(directory)

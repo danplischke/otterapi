@@ -346,3 +346,61 @@ class TestOutputErrors:
         assert exc.value.output_path == str(out / 'py.typed')
         assert isinstance(exc.value.__cause__, PermissionError)
         assert not out.exists()  # still rolled back
+
+
+class TestRollbackIsBestEffort:
+    def test_one_unrestorable_file_does_not_lose_the_rest(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        """A read-only subdirectory and a directory squatting on models.py."""
+        out = tmp_path / 'client'
+        out.mkdir()
+        (out / 'client.py').write_text('# hand-written', encoding='utf-8')
+        (out / 'models.py').mkdir()
+        (out / 'models.py' / 'x.txt').write_text('x', encoding='utf-8')
+        keep = out / 'zz_keep'
+        keep.mkdir()
+        (keep / 'a.txt').write_text('keep', encoding='utf-8')
+        keep.chmod(0o555)
+        try:
+            with pytest.raises(Exception):
+                generate(VALID_SPEC, out, format_output=False)
+        finally:
+            keep.chmod(0o755)
+
+        assert (out / 'client.py').read_text(encoding='utf-8') == '# hand-written'
+        assert (keep / 'a.txt').read_text(encoding='utf-8') == 'keep'
+        assert (out / 'models.py' / 'x.txt').read_text(encoding='utf-8') == 'x'
+
+    def test_failures_are_collected_into_the_warning(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        from upath import UPath
+
+        from otterapi.codegen.codegen import _restore_directory
+
+        out = tmp_path / 'client'
+        out.mkdir()
+        (out / 'blocked').mkdir()
+        snapshot = {'blocked': b'file', 'ok.txt': b'ok'}
+        with caplog.at_level('WARNING'):
+            _restore_directory(UPath(out), snapshot, existed=True)
+
+        assert (out / 'ok.txt').read_bytes() == b'ok'
+        assert 'could not fully roll back' in caplog.text.lower()
+        assert 'blocked' in caplog.text
+
+    def test_unreadable_file_in_output_is_an_output_error(self, tmp_path: Path):
+        from otterapi.exceptions import OutputError
+
+        out = tmp_path / 'client'
+        out.mkdir()
+        secret = out / 'secret.txt'
+        secret.write_text('s', encoding='utf-8')
+        secret.chmod(0)
+        try:
+            with pytest.raises(OutputError) as exc:
+                generate(VALID_SPEC, out, format_output=False)
+        finally:
+            secret.chmod(0o644)
+        assert isinstance(exc.value.__cause__, PermissionError)
