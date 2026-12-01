@@ -680,8 +680,8 @@ class TypeGenerator(OpenAPIProcessor):
         self.types[type_.name] = type_
         return type_
 
-    @staticmethod
     def _resolve_enum_name(
+        self,
         schema: Schema,
         name: str | None,
         base_name: str | None,
@@ -694,6 +694,7 @@ class TypeGenerator(OpenAPIProcessor):
         if enum_name:
             return enum_name
 
+        # Derived names yield to a component that owns the same name.
         if field_name:
             # e.g., Pet + status -> 'PetStatus', Order + status -> 'OrderStatus'
             field_part = sanitize_identifier(field_name, escape_keywords=False)
@@ -701,11 +702,14 @@ class TypeGenerator(OpenAPIProcessor):
                 field_part = field_part[0].upper() + field_part[1:]
             if base_name:
                 base_part = sanitize_identifier(base_name, escape_keywords=False)
-                return f'{base_part}{field_part}'
-            return sanitize_name_python_keywords(field_part)
+                derived = f'{base_part}{field_part}'
+            else:
+                derived = sanitize_name_python_keywords(field_part)
+            return self._claim_name(derived, None) or derived
 
         if base_name:
-            return f'{sanitize_identifier(base_name, escape_keywords=False)}Enum'
+            derived = f'{sanitize_identifier(base_name, escape_keywords=False)}Enum'
+            return self._claim_name(derived, None) or derived
 
         return 'AutoEnum'
 

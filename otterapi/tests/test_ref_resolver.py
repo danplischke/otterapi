@@ -469,6 +469,35 @@ def test_component_keeps_its_name_over_a_parameter_model(tmp_path):
     assert set(models.GetAFilterParam.model_fields) == {'component'}
 
 
+@pytest.mark.parametrize('enum_first', [True, False])
+def test_component_keeps_its_name_over_an_inline_enum(tmp_path, enum_first):
+    """Inline ``Server.status`` enum must not take component ``ServerStatus``."""
+    refs = ('#/components/schemas/Server', '#/components/schemas/ServerStatus')
+    spec = {
+        'openapi': '3.1.0',
+        'info': {'title': 'T', 'version': '1'},
+        'paths': _returning(*(refs if enum_first else refs[::-1])),
+        'components': {
+            'schemas': {
+                'Server': {
+                    'type': 'object',
+                    'properties': {
+                        'status': {'type': 'string', 'enum': ['up', 'down']}
+                    },
+                },
+                'ServerStatus': _obj('id'),
+            }
+        },
+    }
+    name = f'enum_vs_component_{enum_first}'
+    _returned_fields(tmp_path, name, spec)
+    import importlib
+
+    models = importlib.import_module(f'{name}.models')
+    assert set(models.ServerStatus.model_fields) == {'id'}
+    assert not hasattr(models, 'ServerStatusServerStatus')
+
+
 @pytest.mark.parametrize(
     'decoration', [{'description': 'a pet'}, {'nullable': True}], ids=['desc', 'null']
 )
