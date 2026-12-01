@@ -108,7 +108,9 @@ class _StyleSpec:
     fetcher: str
 
 
-_STYLES: dict[PaginationStyle, _StyleSpec] = {
+# Keyed by ``str``: ``PaginationStyle`` is a ``StrEnum``, so a member and its
+# plain value look up the same entry.
+_STYLES: dict[str, _StyleSpec] = {
     PaginationStyle.OFFSET: _StyleSpec(
         'offset', 'int', 0, lambda c: c.offset_param, lambda c: c.limit_param,
         'offset', 'fetch_offset_page',
@@ -127,7 +129,7 @@ _STYLES: dict[PaginationStyle, _StyleSpec] = {
 def _style_spec(pagination_style: PaginationStyle | str | None) -> _StyleSpec | None:
     if pagination_style is None:
         return None
-    return _STYLES[PaginationStyle(pagination_style)]
+    return _STYLES[pagination_style]
 
 
 def pagination_start_knob(
