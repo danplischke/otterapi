@@ -7,7 +7,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-_JSON_PATH_DESCRIPTION = 'JSON path to extract data from response.'
 _PER_ENDPOINT_OVERRIDES_DESCRIPTION = 'Per-endpoint configuration overrides.'
 
 
