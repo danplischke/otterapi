@@ -370,7 +370,9 @@ class TestGeneratedClient:
 
     def test_query_method(self, recorded):
         pkg, client, requests, _ = recorded
-        body = pkg.searchItemsRequestBodyUnnamedModel(q='cats')
+        # The querystring parameter's model no longer takes the bare
+        # ``UnnamedModel`` slot (it is ``FilterItemsFilterParam``).
+        body = pkg.UnnamedModel(q='cats')
         assert pkg.search_items(body=body, client=client) == ['a']
         assert requests[-1].method == 'QUERY'
         assert json.loads(requests[-1].content) == {'q': 'cats'}
@@ -384,6 +386,7 @@ class TestGeneratedClient:
         pkg, client, requests, _ = recorded
         pkg.filter_items(filter={'color': 'red', 'size': 3}, client=client)
         assert requests[-1].url.query == b'color=red&size=3'
+        assert pkg.FilterItemsFilterParam(color='red').color == 'red'
 
     def test_other_querystring_content_is_skipped_with_a_warning(self, recorded):
         pkg, client, requests, log = recorded

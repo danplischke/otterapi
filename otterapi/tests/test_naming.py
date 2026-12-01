@@ -130,3 +130,77 @@ def test_unusable_operation_ids_generate_an_importable_client(tmp_path) -> None:
     )
     assert callable(mod.n2fa)
     assert callable(mod.post_login)
+
+
+def _model_classes(tmp_path, package: str, spec: dict) -> set[str]:
+    import ast
+
+    from otterapi.tests.helpers import generate
+
+    out = generate(spec, tmp_path / package, base_url='https://x.test')
+    tree = ast.parse((out / 'models.py').read_text(encoding='utf-8'))
+    return {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
+
+
+def _object(prop: str) -> dict:
+    return {'type': 'object', 'properties': {prop: {'type': 'string'}}}
+
+
+def test_inline_parameter_models_are_named_after_operation_and_parameter(
+    tmp_path,
+) -> None:
+    ok = {'200': {'description': 'ok'}}
+    spec = {
+        'openapi': '3.1.0',
+        'info': {'title': 'T', 'version': '1'},
+        'paths': {
+            '/users/{id}': {
+                'parameters': [
+                    {
+                        'name': 'id',
+                        'in': 'path',
+                        'required': True,
+                        'schema': {'type': 'string'},
+                    },
+                    {'name': 'scope', 'in': 'query', 'schema': _object('s')},
+                ],
+                'get': {
+                    'operationId': 'getUser',
+                    'parameters': [
+                        {'name': 'filter', 'in': 'query', 'schema': _object('a')},
+                        {
+                            'name': 'meta-data',
+                            'in': 'query',
+                            'content': {'application/json': {'schema': _object('b')}},
+                        },
+                        {'$ref': '#/components/parameters/Paging'},
+                    ],
+                    'responses': ok,
+                },
+            }
+        },
+        'components': {
+            'parameters': {
+                'Paging': {'name': 'page', 'in': 'query', 'schema': _object('p')}
+            }
+        },
+    }
+    first = _model_classes(tmp_path, 'inline_params', spec)
+    assert {
+        'GetUserFilterParam',
+        'GetUserMetaDataParam',
+        'PagingParam',
+        'UsersIdScopeParam',
+    } <= first
+    assert not any(name.startswith('UnnamedModel') for name in first)
+
+    # A new inline parameter elsewhere does not rename the existing models.
+    spec['paths']['/a'] = {
+        'get': {
+            'operationId': 'aFirst',
+            'parameters': [{'name': 'q', 'in': 'query', 'schema': _object('z')}],
+            'responses': ok,
+        }
+    }
+    second = _model_classes(tmp_path, 'inline_params_2', spec)
+    assert second == first | {'AFirstQParam'}

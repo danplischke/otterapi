@@ -1710,12 +1710,18 @@ class TypeGenerator(OpenAPIProcessor):
         schema: Schema | Reference | bool,
         base_name: str | None = None,
         field_name: str | None = None,
+        name: str | None = None,
     ) -> Type:
+        """Map ``schema`` to a Python type.
+
+        ``name`` names the model an inline, untitled object schema becomes;
+        without it the model is called ``UnnamedModel`` (numbered on reuse).
+        """
         if isinstance(schema, bool):
             context = '.'.join(part for part in (base_name, field_name) if part)
             return self._boolean_schema_to_type(schema, context=context or '<inline>')
         if not isinstance(schema, Reference):
-            return self._schema_to_type_uncached(schema, base_name, field_name)
+            return self._schema_to_type_uncached(schema, base_name, field_name, name)
 
         # A ``$ref`` is cached by its own path: the generated model can be named
         # after the schema's ``title`` rather than its component key (Stripe:
@@ -1759,6 +1765,7 @@ class TypeGenerator(OpenAPIProcessor):
         schema: Schema | Reference,
         base_name: str | None = None,
         field_name: str | None = None,
+        name: str | None = None,
     ) -> Type:
         resolved, schema_name = self._resolve_reference(schema)
         if isinstance(resolved, bool):
@@ -1794,7 +1801,7 @@ class TypeGenerator(OpenAPIProcessor):
             type_ = self._make_any_type()
         elif resolved.type == DataType.object or resolved.type is None:
             type_ = self._create_object_type(
-                resolved, name=schema_name, base_name=effective_base_name
+                resolved, name=schema_name or name, base_name=effective_base_name
             )
         elif isinstance(resolved.type, list) and (
             resolved.properties or resolved.allOf
@@ -1803,7 +1810,7 @@ class TypeGenerator(OpenAPIProcessor):
             # spec adapter (e.g. ``nullable: true`` with no explicit ``type``
             # becomes ``type: [null]``).  Treat as object and wrap nullable.
             type_ = self._create_object_type(
-                resolved, name=schema_name, base_name=effective_base_name
+                resolved, name=schema_name or name, base_name=effective_base_name
             )
             if self._is_nullable(resolved):
                 type_ = self._make_nullable_type(type_)
