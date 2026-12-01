@@ -127,6 +127,8 @@ class TestSchemaResolverChainingAndCycles:
             ('properties/id', 'number', 'OrderId'),
             ('allOf/0', 'object', 'OrderAllOf0'),
             ('properties/a~1b', 'null', 'OrderAB'),
+            ('properties/a%2Fb', 'null', 'OrderAB'),
+            ('properties/c%7E01d', 'null', 'OrderC1d'),
         ],
     )
     def test_resolves_pointers_into_a_component_schema(
@@ -134,7 +136,11 @@ class TestSchemaResolverChainingAndCycles:
     ):
         order = Schema(
             type='object',
-            properties={'id': Schema(type='number'), 'a/b': Schema(type='null')},
+            properties={
+                'id': Schema(type='number'),
+                'a/b': Schema(type='null'),
+                'c~1d': Schema(type='null'),
+            },
             allOf=[Schema(type='object')],
             definitions={
                 'lineItem': Schema(
@@ -151,7 +157,14 @@ class TestSchemaResolverChainingAndCycles:
 
     @pytest.mark.parametrize(
         'pointer',
-        ['definitions/missing', 'properties/id/items', 'allOf/3', 'notAKeyword/x'],
+        [
+            'definitions/missing',
+            'properties/id/items',
+            'allOf/3',
+            'allOf/00',
+            'allOf/\u00b2',
+            'notAKeyword/x',
+        ],
     )
     def test_rejects_unresolvable_component_subpointer(self, pointer):
         order = Schema(
