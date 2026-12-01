@@ -87,3 +87,16 @@ class TestCLIErrors:
         result = runner.invoke(app, ['generate', '-c', 'bad.toml'])
         assert result.exit_code == 1
         assert '[tool.otterapi]' in result.output
+
+
+def test_config_syntax_error_is_reported_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / 'otter.json').write_text('{"documents": [', encoding='utf-8')
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(app, ['generate', '-c', 'otter.json'])
+    assert result.exit_code == 1
+    output = ' '.join(result.output.split())  # undo Rich's line wrapping
+    assert 'Error: Invalid JSON syntax: ' in output
+    assert "in 'otter.json'" in output
+    assert 'Traceback' not in result.output

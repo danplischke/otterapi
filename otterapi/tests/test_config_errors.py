@@ -184,3 +184,32 @@ class TestMissingConfigSection:
         assert isinstance(exc.value, ConfigurationError)
         assert isinstance(exc.value, KeyError)  # what load_toml raised before
         assert str(exc.value) == f"No [tool.otterapi] section found in '{path}'"
+
+
+class TestConfigSyntaxErrors:
+    @pytest.mark.parametrize(
+        ('name', 'content', 'label'),
+        [
+            ('otter.yaml', 'documents: [\n  - source: x\n', 'YAML'),
+            ('otter.json', '{"documents": [', 'JSON'),
+            ('otter.toml', '[tool.otterapi\nx = 1\n', 'TOML'),
+        ],
+    )
+    def test_parse_error_is_a_configuration_error_naming_the_file(
+        self, tmp_path: Path, name: str, content: str, label: str
+    ):
+        from otterapi.exceptions import ConfigurationError
+
+        path = tmp_path / name
+        path.write_text(content, encoding='utf-8')
+        with pytest.raises(ConfigurationError) as exc:
+            get_config(str(path))
+        assert exc.value.config_path == str(path)
+        assert str(exc.value).startswith(f'Invalid {label} syntax: ')
+        assert str(exc.value).endswith(f" in '{path}'")
+        assert exc.value.__cause__ is not None
+        assert type(exc.value.__cause__).__module__.split('.')[0] in (
+            'yaml',
+            'json',
+            'tomllib',
+        )

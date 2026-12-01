@@ -1545,7 +1545,9 @@ Codegen(config).generate()
 ```
 
 Generation failures raise subclasses of `otterapi.OtterAPIError`:
-`ConfigurationError` (with `ConfigValidationError` for invalid config files),
+`ConfigurationError` (with `ConfigValidationError` for invalid config files;
+a config file that is not valid YAML, JSON or TOML raises `ConfigurationError`
+with the parser's error as `__cause__`),
 `SchemaError` for the OpenAPI document (`SchemaLoadError`,
 `SchemaValidationError` and `SchemaReferenceError` narrow it down),
 `UnsupportedFeatureError`, and `OutputError`.
