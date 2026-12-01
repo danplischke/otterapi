@@ -135,14 +135,9 @@ class TestNullableUpgrade:
 class TestNullableWithoutTypeDoesNotCrash:
     """``nullable: true`` without a primitive ``type`` must not crash.
 
-    v3.0 allows it; the upgrader promotes it to ``type: [null]``, and the
-    TypeGenerator has to cope with that edge case.
-
-    Known cosmetic wart: the resulting annotation is spelled
-    ``None | None | None`` (equivalent to ``None`` at type-check time).
-    Not a correctness bug -- just aesthetically noisy -- so we assert
-    the crash-safety guarantee here and leave the normalization for a
-    future pass.
+    v3.0 allows it. A bare ``{nullable: true}`` stays type-less (so ``Any``);
+    with a composition the upgrader promotes it to ``type: [null]`` and the
+    TypeGenerator wraps the composition ``| None``.
     """
 
     def test_nullable_without_type_upgrades_cleanly(self):
@@ -176,6 +171,24 @@ class TestNullableWithoutTypeDoesNotCrash:
             if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
         }
         assert field_names == {'id', 'maybe'}
+
+    def test_bare_nullable_accepts_any_value(self):
+        """``{nullable: true}`` alone allows any value, not only ``null``."""
+        spec = {
+            'openapi': '3.0.0',
+            'info': {'title': 'test', 'version': '1.0.0'},
+            'paths': {},
+            'components': {
+                'schemas': {
+                    'User': {
+                        'type': 'object',
+                        'properties': {'maybe': {'nullable': True}},
+                    },
+                },
+            },
+        }
+        source = _emit_user(spec)
+        assert 'maybe: Any' in source
 
 
 class TestV2NullableArrayItems:
