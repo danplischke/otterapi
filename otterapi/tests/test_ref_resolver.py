@@ -454,3 +454,41 @@ def test_component_keeps_its_name_over_a_parameter_model(tmp_path):
     assert fields == {'get_a': {'component'}}
     models = importlib.import_module('param_vs_component.models')
     assert set(models.GetAFilterParam.model_fields) == {'component'}
+
+
+@pytest.mark.parametrize(
+    'decoration', [{'description': 'a pet'}, {'nullable': True}], ids=['desc', 'null']
+)
+def test_allof_alias_param_collapses_to_the_referenced_type(tmp_path, decoration):
+    spec = {
+        'openapi': '3.0.3',
+        'info': {'title': 'T', 'version': '1'},
+        'paths': {
+            '/a': {
+                'get': {
+                    'operationId': 'getA',
+                    'parameters': [
+                        {
+                            'name': 'filter',
+                            'in': 'query',
+                            'schema': {
+                                'allOf': [{'$ref': '#/components/schemas/Pet'}],
+                                **decoration,
+                            },
+                        }
+                    ],
+                    'responses': {'200': {'description': 'ok'}},
+                }
+            }
+        },
+        'components': {'schemas': {'Pet': _obj('name')}},
+    }
+    from otterapi.tests.helpers import generate_package
+
+    pkg = generate_package(
+        tmp_path,
+        f'allof_param_{next(iter(decoration))}',
+        spec,
+        base_url='https://x.test',
+    )
+    assert not hasattr(pkg.models, 'GetAFilterParam')

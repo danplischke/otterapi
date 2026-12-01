@@ -1716,7 +1716,7 @@ class TypeGenerator(OpenAPIProcessor):
             return type_
 
         own_name = schema_name or name
-        if not (own_name or fallback_name) and self._is_allof_alias(resolved):
+        if not own_name and self._is_allof_alias(resolved):
             # ``allOf: [$ref]`` is the usual way to decorate a reference (with a
             # description or ``nullable``); an anonymous wrapper subclass adds
             # nothing, so use the referenced type itself.
