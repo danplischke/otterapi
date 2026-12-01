@@ -109,9 +109,12 @@ class AuthScheme:
         return self.kind != 'basic'
 
 
-def _env_var_name(prefix: str, scheme_name: str) -> str:
-    """Build the environment variable name for *scheme_name*."""
-    upper = to_env_var_name(scheme_name)
+def _env_var_name(prefix: str, scheme_name: str, python_name: str) -> str:
+    """Build the environment variable name for *scheme_name*.
+
+    Falls back to *python_name* when the spec name has nothing ASCII in it.
+    """
+    upper = to_env_var_name(scheme_name) or to_env_var_name(python_name)
     return f'{prefix}_{upper}' if prefix else upper
 
 
@@ -183,8 +186,10 @@ def collect_auth_schemes(
             continue
 
         # sanitize_identifier would PascalCase this into a class-style name;
-        # these are constructor parameters, so they stay snake_case.
-        python_name = sanitize_parameter_field_name(to_snake_case(scheme_name))
+        # these are constructor parameters, so they stay snake_case. A name
+        # with nothing ASCII in it (``認証``) gets a generic one.
+        snake = to_snake_case(scheme_name)
+        python_name = sanitize_parameter_field_name(snake) if snake else 'credential'
         # Distinct spec names can sanitize to the same identifier.
         candidate = python_name
         suffix = 2
@@ -200,7 +205,7 @@ def collect_auth_schemes(
                 python_name=candidate,
                 kind=kind,
                 wire_name=wire_name,
-                env_var=configured or _env_var_name(env_prefix, scheme_name),
+                env_var=configured or _env_var_name(env_prefix, scheme_name, candidate),
             )
         )
 

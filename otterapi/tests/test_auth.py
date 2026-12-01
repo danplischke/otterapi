@@ -9,6 +9,7 @@ test here generates a client for one scheme type and drives it through an
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx2
@@ -84,6 +85,24 @@ class TestCollectAuthSchemes:
         client = mod.Client(key='k')
         assert not hasattr(client, 'weird')
         assert _send(mod, client).headers['X-Key'] == 'k'
+
+    def test_scheme_name_without_ascii_gets_a_fallback_name(self):
+        # Strict validation rejects such component keys, but a lenient or
+        # pre-built document can still carry them.
+        schemes = {
+            '認証': SimpleNamespace(type='apiKey', in_='header', name='X-Key'),
+            '鍵': SimpleNamespace(type='http', scheme='bearer'),
+        }
+        adapter = SimpleNamespace(
+            document=SimpleNamespace(
+                components=SimpleNamespace(securitySchemes=schemes)
+            )
+        )
+        collected = collect_auth_schemes(adapter, env_prefix='API')  # type: ignore[arg-type]
+        assert [(s.python_name, s.env_var) for s in collected] == [
+            ('credential', 'API_CREDENTIAL'),
+            ('credential_2', 'API_CREDENTIAL_2'),
+        ]
 
 
 # ---------------------------------------------------------------------------

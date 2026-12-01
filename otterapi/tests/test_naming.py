@@ -98,3 +98,35 @@ def test_path_pattern_is_validated(pattern: str, message: str) -> None:
 def test_override_must_be_a_non_keyword_identifier(name: str) -> None:
     with pytest.raises(ValueError, match='not a valid function name'):
         NamingConfig(overrides={'op': name})
+
+
+def test_operation_id_starting_with_a_digit_becomes_an_identifier() -> None:
+    ops = _ops(('2fa', '/2fa'), ('2FA_reset', '/reset'))
+    names = [a.fn_name for a in assign_names(ops, NamingConfig(), None)]
+    assert names == ['n2fa', 'n2_fa_reset']
+    assert all(name.isidentifier() for name in names)
+
+
+def test_operation_id_without_ascii_falls_back_to_the_path_name() -> None:
+    ops = [NamedOperation(raw_name='認証', method='post', path='/auth/{id}/login')]
+    names = [a.fn_name for a in assign_names(ops, NamingConfig(), None)]
+    assert names == ['post_auth_id_login']
+
+
+def test_unusable_operation_ids_generate_an_importable_client(tmp_path) -> None:
+    from otterapi.tests.helpers import generate_package
+
+    ok = {'200': {'description': 'ok'}}
+    spec = {
+        'openapi': '3.1.0',
+        'info': {'title': 'T', 'version': '1'},
+        'paths': {
+            '/2fa': {'post': {'operationId': '2fa', 'responses': ok}},
+            '/login': {'post': {'operationId': '認証', 'responses': ok}},
+        },
+    }
+    mod = generate_package(
+        tmp_path, 'unusable_ids', spec, base_url='https://x.test', format_output=False
+    )
+    assert callable(mod.n2fa)
+    assert callable(mod.post_login)

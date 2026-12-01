@@ -190,6 +190,12 @@ documents:
     function_naming: path   # get_v1_feed_trial_changes, get_v1_feed_hcp_profile_changes, ...
 ```
 
+An `operationId` that starts with a digit gets an `n` prefix (`2fa` → `n2fa`,
+like resource attributes), and one with nothing usable left after converting
+to an ASCII identifier (`認証`) falls back to the method-and-path name. A
+security scheme name with nothing ASCII in it becomes a `credential` constructor
+argument.
+
 #### Renaming Functions
 
 `naming.rules` rewrites every operation's name with regular expressions, in

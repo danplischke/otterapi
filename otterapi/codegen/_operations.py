@@ -15,6 +15,7 @@ from typing import Any, Literal, cast
 
 from otterapi.codegen._openapi_adapter import OpenAPIAdapter
 from otterapi.codegen.ast_utils import HTTP_MODULE, _name, _union_expr
+from otterapi.codegen.naming import path_based_name
 from otterapi.codegen.schema import SchemaResolver
 from otterapi.codegen.types import (
     BodyField,
@@ -572,18 +573,6 @@ class OperationExtractor:
 
         return params, body_info
 
-    @staticmethod
-    def _path_based_name(method: str, path: str) -> str:
-        """Derive a raw function name from an HTTP method and URL path.
-
-        Example: ``('get', '/v1/feed/trial/changes')`` ->
-        ``'get__v1_feed_trial_changes'`` (``to_snake_case`` collapses the stray
-        underscores afterwards). The method is always included so that different
-        verbs on the same path (e.g. GET vs POST ``/search/count``) stay distinct.
-        """
-        cleaned = path.replace('/', '_').replace('{', '').replace('}', '')
-        return f'{method}_{cleaned}'
-
     def _raw_operation_name(self, method: str, path: str, operation: Operation) -> str:
         """Return the pre-sanitized function name for an operation.
 
@@ -594,8 +583,8 @@ class OperationExtractor:
         falling back to the path when it is absent.
         """
         if self.config.function_naming == 'path':
-            return self._path_based_name(method, path)
-        return operation.operationId or self._path_based_name(method, path)
+            return path_based_name(method, path)
+        return operation.operationId or path_based_name(method, path)
 
     def _generate_endpoint(
         self,
