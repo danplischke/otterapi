@@ -11,12 +11,14 @@ fixes can't be worked around by staying on a 3.0 spec.
 from __future__ import annotations
 
 import ast
+import importlib
 
 from pydantic import TypeAdapter
 
 from otterapi.codegen.types import TypeGenerator
 from otterapi.openapi import UniversalOpenAPI
 from otterapi.openapi.v3_2.v3_2 import OpenAPI
+from otterapi.tests.helpers import generate_package
 
 
 def _typegen_from(spec: dict) -> TypeGenerator:
@@ -271,3 +273,67 @@ class TestNullableComposition:
         )
         assert 'any: Pet | str | None' in source
         assert 'typed: Pet | str | None' in source
+
+
+class TestAllOfBaseReusesBuiltModel:
+    """An ``allOf`` ``$ref`` base must reuse the already-built model.
+
+    Rebuilding it gave a second build whose nullable-union field came out
+    differently, so the copy was registered as ``BA`` and ``B`` subclassed it
+    instead of ``A`` (seen on Airflow's ``DAGDetail``/``DAG``).
+    """
+
+    def test_allof_ref_base_is_the_cached_model(self, tmp_path):
+        def op(name: str) -> dict:
+            response = {
+                '200': {
+                    'description': 'ok',
+                    'content': {
+                        'application/json': {
+                            'schema': {'$ref': f'#/components/schemas/{name}'}
+                        }
+                    },
+                }
+            }
+            return {'get': {'operationId': f'get{name}', 'responses': response}}
+
+        spec = {
+            'openapi': '3.0.0',
+            'info': {'title': 'allof base', 'version': '1.0.0'},
+            'servers': [{'url': 'https://example.com'}],
+            'paths': {'/a': op('A'), '/b': op('B')},
+            'components': {
+                'schemas': {
+                    'A': {
+                        'type': 'object',
+                        'properties': {'s': {'$ref': '#/components/schemas/S'}},
+                    },
+                    'B': {
+                        'allOf': [
+                            {'$ref': '#/components/schemas/A'},
+                            {
+                                'type': 'object',
+                                'properties': {'extra': {'type': 'string'}},
+                            },
+                        ]
+                    },
+                    'S': {
+                        'nullable': True,
+                        'anyOf': [
+                            {'$ref': '#/components/schemas/N'},
+                            {'$ref': '#/components/schemas/M'},
+                        ],
+                    },
+                    'N': {
+                        'type': 'object',
+                        'nullable': True,
+                        'properties': {'n': {'type': 'string'}},
+                    },
+                    'M': {'type': 'object', 'properties': {'m': {'type': 'string'}}},
+                }
+            },
+        }
+        generate_package(tmp_path, 'allof_base_pkg', spec)
+        models = importlib.import_module('allof_base_pkg.models')
+        assert not hasattr(models, 'BA')
+        assert issubclass(models.B, models.A)
