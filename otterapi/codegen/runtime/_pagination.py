@@ -10,6 +10,7 @@ from typing import Any, Generic, TypeVar
 
 T = TypeVar('T')
 E = TypeVar('E')
+_PageT = TypeVar('_PageT')
 
 logger = logging.getLogger(__name__)
 
@@ -276,7 +277,7 @@ def _request_limit(page_size: int, budget: int | None) -> int:
 
 
 def _build_offset_page(
-    page_cls: type[Any],
+    page_cls: Callable[..., _PageT],
     next_fetcher: Callable[..., Any],
     data: Any,
     fetch_page: Callable[..., Any],
@@ -287,7 +288,7 @@ def _build_offset_page(
     limit: int,
     page_size: int,
     budget_before: int | None,
-) -> Any:
+) -> _PageT:
     items, total, following = _offset_step(
         data, extract_items, get_total, offset, limit
     )
@@ -389,7 +390,7 @@ def _cursor_step(
 
 
 def _build_cursor_page(
-    page_cls: type[Any],
+    page_cls: Callable[..., _PageT],
     next_fetcher: Callable[..., Any],
     data: Any,
     fetch_page: Callable[..., Any],
@@ -400,7 +401,7 @@ def _build_cursor_page(
     cursor: str | None,
     page_size: int,
     fetched_before: int,
-) -> Any:
+) -> _PageT:
     items, total, fetched, following = _cursor_step(
         data, extract_items, get_next_cursor, get_total, cursor, fetched_before
     )
@@ -498,7 +499,7 @@ def _numbered_step(
 
 
 def _build_numbered_page(
-    page_cls: type[Any],
+    page_cls: Callable[..., _PageT],
     next_fetcher: Callable[..., Any],
     data: Any,
     fetch_page: Callable[..., Any],
@@ -508,7 +509,7 @@ def _build_numbered_page(
     get_total: Callable[[Any], int | None] | None,
     page: int,
     page_size: int,
-) -> Any:
+) -> _PageT:
     items, total_pages, following = _numbered_step(
         data, extract_items, get_total_pages, page, page_size
     )
