@@ -65,6 +65,23 @@ class TestCLIInit:
         ]
         assert tomllib.loads(rendered) == {'tool': {'otterapi': expected}}
 
+    def test_toml_render_round_trips_non_bmp_and_control_characters(self):
+        config = {
+            'source': 'spec \U0001f9a6.yaml',
+            'headers': {'k\U0001f9a6\x7f': 'tab\tnl\nnul\x00del\x7fbell\x07'},
+        }
+        rendered = _render_toml_config(config)
+        assert tomllib.loads(rendered) == {'tool': {'otterapi': config}}
+
+    def test_toml_render_drops_none_inside_lists_like_top_level_none(self):
+        config = {'include_paths': ['/a', None, '/b'], 'nested': [[None], {'x': 1}]}
+        rendered = _render_toml_config(config)
+        assert tomllib.loads(rendered) == {
+            'tool': {
+                'otterapi': {'include_paths': ['/a', '/b'], 'nested': [[], {'x': 1}]}
+            }
+        }
+
 
 class TestResolveCodegenConfig:
     def test_base_url_override_does_not_mutate_loaded_models(self):

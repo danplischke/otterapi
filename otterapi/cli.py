@@ -335,7 +335,24 @@ _TOML_BARE_KEY = re.compile(r'[A-Za-z0-9_-]+')
 def _toml_key(key: Any) -> str:
     """Render a TOML key, quoting it unless it is a valid bare key."""
     key = str(key)
-    return key if _TOML_BARE_KEY.fullmatch(key) else json.dumps(key)
+    return key if _TOML_BARE_KEY.fullmatch(key) else _toml_string(key)
+
+
+def _toml_string(value: str) -> str:
+    """Render ``value`` as a TOML basic string.
+
+    JSON string escapes are not a subset of TOML's: ASCII-only JSON spells a
+    non-BMP character as a surrogate pair, which TOML rejects.  With
+    ``ensure_ascii=False`` JSON escapes only quotes, backslashes and
+    U+0000-U+001F, all in forms TOML accepts, but leaves DEL raw, which TOML
+    forbids in a basic string, so DEL is escaped by hand.
+    """
+    return json.dumps(value, ensure_ascii=False).replace('\x7f', '\\u007f')
+
+
+def _without_none(value: list[Any] | tuple[Any, ...]) -> list[Any]:
+    """Drop ``None`` items: TOML has no null, as for ``None`` table values."""
+    return [item for item in value if item is not None]
 
 
 def _format_toml_value(value: Any) -> str:
@@ -352,9 +369,10 @@ def _format_toml_value(value: Any) -> str:
         )
         return f'{{ {items} }}' if items else '{}'
     if isinstance(value, (list, tuple)):
-        return '[' + ', '.join(_format_toml_value(v) for v in value) + ']'
-    # JSON string escapes are a subset of TOML basic-string escapes.
-    return json.dumps(str(value))
+        return (
+            '[' + ', '.join(_format_toml_value(v) for v in _without_none(value)) + ']'
+        )
+    return _toml_string(str(value))
 
 
 def _is_table_array(value: Any) -> bool:
@@ -368,7 +386,11 @@ def _is_table_array(value: Any) -> bool:
 def _render_toml_table(header: str, data: dict[str, Any], lines: list[str]) -> None:
     """Append ``data`` as the TOML table ``header`` (and its sub-tables)."""
     # TOML has no null; an unset value is simply left out.
-    data = {k: v for k, v in data.items() if v is not None}
+    data = {
+        k: _without_none(v) if isinstance(v, (list, tuple)) else v
+        for k, v in data.items()
+        if v is not None
+    }
     # Plain key/values must precede any sub-table header, or they would be
     # parsed as members of that sub-table.
     for key, value in data.items():
