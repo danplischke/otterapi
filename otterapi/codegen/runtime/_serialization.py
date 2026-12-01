@@ -288,7 +288,7 @@ def serialize_cookies(cookies: Any, styles: Any = None) -> str | None:
     for name, value in cookies.items():
         if value is None or value is NOTSET:
             continue
-        style, _explode = cookie_styles.get(name, ('form', True))
+        style = cookie_styles.get(name, ('form', True))[0]
         # ``items`` are joined with literal commas (the form-style delimiter
         # for arrays and objects); each item is encoded on its own.
         if style == 'json':
