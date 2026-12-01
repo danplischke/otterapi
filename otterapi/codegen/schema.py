@@ -433,24 +433,33 @@ class SchemaResolver:
         if ref_str in self._cache:
             return self._cache[ref_str]
 
-        seen: set[str] = set()
+        # Every hop of a ``$ref`` chain is cached, not just the entry, so a
+        # later lookup of any ref on it -- or of a chain that joins it -- is
+        # not walked again.  Nothing is cached until the chain has resolved,
+        # so a cycle raises on every attempt.
+        chain: list[tuple[str, str | None]] = []
+        tail_name: str | None = None
         current: Reference | Schema | bool = reference
-        first_name: str | None = None
         while isinstance(current, Reference):
-            if current.ref in seen:
+            ref = current.ref
+            if ref in self._cache:
+                current, tail_name = self._cache[ref]
+                break
+            if any(ref == seen for seen, _ in chain):
                 raise SchemaReferenceError(
-                    current.ref,
-                    f'Circular $ref cycle detected involving {current.ref!r}',
+                    ref, f'Circular $ref cycle detected involving {ref!r}'
                 )
-            seen.add(current.ref)
-            resolved, name = self._resolve_ref_string(current.ref)
-            if first_name is None:
-                first_name = name
+            resolved, name = self._resolve_ref_string(ref)
+            chain.append((ref, name))
             current = resolved
 
-        result = (current, first_name)
-        self._cache[ref_str] = result
-        return result
+        # Each ref is named after itself, or the first named ref after it.
+        name = tail_name
+        for ref, own_name in reversed(chain):
+            if own_name is not None:
+                name = own_name
+            self._cache[ref] = (current, name)
+        return self._cache[ref_str]
 
     def resolve_component(
         self,

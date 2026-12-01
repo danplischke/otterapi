@@ -46,6 +46,50 @@ class TestSchemaResolverChainingAndCycles:
         assert schema.type.value == 'string'
         assert name == 'Alias'
 
+    def test_each_ref_in_a_chain_is_resolved_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        doc = _doc(
+            Components(
+                schemas={
+                    'Outer': Reference(**{'$ref': '#/components/schemas/Alias'}),
+                    'Other': Reference(**{'$ref': '#/components/schemas/Alias'}),
+                    'Alias': Reference(**{'$ref': '#/components/schemas/Target'}),
+                    'Target': Schema(type='string'),
+                }
+            )
+        )
+        resolver = SchemaResolver(doc)
+        calls: list[str] = []
+        original = resolver._resolve_ref_string
+
+        def spy(ref: str):
+            calls.append(ref)
+            return original(ref)
+
+        monkeypatch.setattr(resolver, '_resolve_ref_string', spy)
+
+        def resolve(name: str):
+            return resolver.resolve_reference(
+                Reference(**{'$ref': f'#/components/schemas/{name}'})
+            )
+
+        outer, outer_name = resolve('Outer')
+        other, other_name = resolve('Other')
+        alias, alias_name = resolve('Alias')
+        target, target_name = resolve('Target')
+
+        assert outer is other is alias is target
+        assert (outer_name, other_name, alias_name, target_name) == (
+            'Outer',
+            'Other',
+            'Alias',
+            'Target',
+        )
+        assert sorted(calls) == sorted(
+            f'#/components/schemas/{n}' for n in ('Outer', 'Other', 'Alias', 'Target')
+        )
+
     def test_cyclic_schema_ref_raises_schema_reference_error(self):
         doc = _doc(
             Components(
