@@ -35,6 +35,7 @@ __all__ = [
     'attach_cookies',
     'build_multipart_body',
     'build_request_body',
+    'dump_json_body',
     'format_path_param',
     'serialize_cookies',
     'serialize_headers',
@@ -363,6 +364,30 @@ def build_request_body(
     return model.model_validate(supplied).model_dump(
         mode='json', by_alias=True, exclude_unset=exclude_unset
     )
+
+
+def dump_json_body(value: Any, *, exclude_unset: bool = True) -> Any:
+    """Render a JSON request body that is not a single model as JSON data.
+
+    A ``oneOf``/``anyOf`` body is annotated as a union of models and an array
+    body as a list of them; neither has a ``model_dump`` of its own, and
+    ``json=`` cannot encode a model instance. Models anywhere in the value are
+    dumped the way a single-model body is, and the scalars ``json`` rejects
+    (datetimes, enums, UUIDs, decimals) get their wire form.
+    """
+    dump = getattr(value, 'model_dump', None)
+    if callable(dump):
+        return dump(mode='json', by_alias=True, exclude_unset=exclude_unset)
+    if isinstance(value, Mapping):
+        return {
+            key: dump_json_body(item, exclude_unset=exclude_unset)
+            for key, item in value.items()
+        }
+    if _is_sequence(value):
+        return [dump_json_body(item, exclude_unset=exclude_unset) for item in value]
+    if isinstance(value, (Enum, date, time, Decimal, UUID)):
+        return _json_default(value)
+    return value
 
 
 def _json_default(value: Any) -> Any:
