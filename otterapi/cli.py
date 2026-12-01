@@ -6,6 +6,7 @@ from OpenAPI specifications.
 
 import json
 import logging
+import re
 import traceback
 from pathlib import Path
 from typing import Annotated, Any
@@ -328,27 +329,66 @@ def generate(
         raise typer.Exit(1)
 
 
+_TOML_BARE_KEY = re.compile(r'[A-Za-z0-9_-]+')
+
+
+def _toml_key(key: Any) -> str:
+    """Render a TOML key, quoting it unless it is a valid bare key."""
+    key = str(key)
+    return key if _TOML_BARE_KEY.fullmatch(key) else json.dumps(key)
+
+
 def _format_toml_value(value: Any) -> str:
-    """Format a scalar value as a TOML literal."""
+    """Format a value as an inline TOML literal (arrays and inline tables too)."""
     if isinstance(value, bool):
         return 'true' if value else 'false'
     if isinstance(value, (int, float)):
         return str(value)
+    if isinstance(value, dict):
+        items = ', '.join(
+            f'{_toml_key(k)} = {_format_toml_value(v)}'
+            for k, v in value.items()
+            if v is not None
+        )
+        return f'{{ {items} }}' if items else '{}'
+    if isinstance(value, (list, tuple)):
+        return '[' + ', '.join(_format_toml_value(v) for v in value) + ']'
+    # JSON string escapes are a subset of TOML basic-string escapes.
     return json.dumps(str(value))
+
+
+def _is_table_array(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(isinstance(item, dict) for item in value)
+    )
+
+
+def _render_toml_table(header: str, data: dict[str, Any], lines: list[str]) -> None:
+    """Append ``data`` as the TOML table ``header`` (and its sub-tables)."""
+    # TOML has no null; an unset value is simply left out.
+    data = {k: v for k, v in data.items() if v is not None}
+    # Plain key/values must precede any sub-table header, or they would be
+    # parsed as members of that sub-table.
+    for key, value in data.items():
+        if not (isinstance(value, dict) and value) and not _is_table_array(value):
+            lines.append(f'{_toml_key(key)} = {_format_toml_value(value)}')
+    for key, value in data.items():
+        child = f'{header}.{_toml_key(key)}'
+        if isinstance(value, dict) and value:
+            lines.extend(('', f'[{child}]'))
+            _render_toml_table(child, value, lines)
+        elif _is_table_array(value):
+            for item in value:
+                lines.extend(('', f'[[{child}]]'))
+                _render_toml_table(child, item, lines)
 
 
 def _render_toml_config(config_data: dict[str, Any]) -> str:
     """Render a config dict as a ``[tool.otterapi]`` TOML document."""
     lines = ['[tool.otterapi]']
-    for key, value in config_data.items():
-        if key == 'documents':
-            continue
-        lines.append(f'{key} = {_format_toml_value(value)}')
-    for doc in config_data.get('documents', []):
-        lines.append('')
-        lines.append('[[tool.otterapi.documents]]')
-        for key, value in doc.items():
-            lines.append(f'{key} = {_format_toml_value(value)}')
+    _render_toml_table('tool.otterapi', config_data, lines)
     return '\n'.join(lines) + '\n'
 
 

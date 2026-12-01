@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from typer.testing import CliRunner
 
-from otterapi.cli import _resolve_codegen_config, app
+from otterapi.cli import _render_toml_config, _resolve_codegen_config, app
 from otterapi.config import CodegenConfig, DocumentConfig, get_config
 
 runner = CliRunner()
@@ -32,6 +33,37 @@ class TestCLIInit:
         assert loaded.documents[0].output == './client'
         assert loaded.documents[0].models_file == 'models.py'
         assert loaded.documents[0].endpoints_file == 'endpoints.py'
+
+    def test_toml_render_round_trips_nested_sections(self):
+        config = {
+            'generate_endpoints': True,
+            'documents': [
+                {
+                    'source': 'https://example.test/openapi.json',
+                    'output': './client',
+                    'include_paths': ['/pets/*', '/stores/*'],
+                    'pagination': {
+                        'enabled': True,
+                        'endpoints': {
+                            'list_pets': {'style': 'offset', 'limit_param': 'n'},
+                        },
+                    },
+                    'headers': {'X-Trace "id"': 'a\\b', 'empty': {}},
+                    'servers': [{'url': 'https://a'}, 'https://b'],
+                    'split': {'enabled': False, 'groups': []},
+                    'unset': None,
+                },
+                {'source': 'second.yaml', 'output': './second'},
+            ],
+        }
+        rendered = _render_toml_config(config)
+
+        expected = dict(config)
+        expected['documents'] = [
+            {k: v for k, v in doc.items() if v is not None}
+            for doc in config['documents']
+        ]
+        assert tomllib.loads(rendered) == {'tool': {'otterapi': expected}}
 
 
 class TestResolveCodegenConfig:
