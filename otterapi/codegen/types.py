@@ -1250,13 +1250,21 @@ class TypeGenerator(OpenAPIProcessor):
             for t in (schema.anyOf or schema.oneOf or [])
         ]
 
-        union_ast = _union_expr(
-            types=[t.annotation_ast for t in types_ if t.annotation_ast is not None]
-        )
+        # Variants can repeat a type: an alias (``A: {$ref: User}``) and its
+        # target are the same model.
+        members: dict[str, ast.expr] = {}
+        for t in types_:
+            if t.annotation_ast is not None:
+                members.setdefault(ast.dump(t.annotation_ast), t.annotation_ast)
+        union_ast = _union_expr(types=list(members.values()))
 
         extra_imports: dict[str, set[str]] = {}
         annotation_ast: ast.expr
-        if schema.discriminator is not None and self._discriminator_is_literal(schema):
+        if (
+            schema.discriminator is not None
+            and len(members) > 1
+            and self._discriminator_is_literal(schema)
+        ):
             discriminator_kw = ast.keyword(
                 arg='discriminator',
                 value=ast.Constant(value=schema.discriminator.propertyName),
@@ -1735,6 +1743,10 @@ class TypeGenerator(OpenAPIProcessor):
                 self._cyclic.update(self._building)
             return self.types[known]
 
+        aliased = self._alias_to_type(schema, base_name, field_name)
+        if aliased is not None:
+            return aliased
+
         sanitized_ref_name = sanitize_identifier(ref.split('/')[-1])
         if sanitized_ref_name in self.types:
             # If the cached type is still being built, this is a cycle;
@@ -1759,6 +1771,41 @@ class TypeGenerator(OpenAPIProcessor):
         if type_.name and type_.name in self.types:
             self._ref_type_names[ref] = type_.name
         return type_
+
+    def _alias_to_type(
+        self, ref: Reference, base_name: str | None, field_name: str | None
+    ) -> Type | None:
+        """The target's type when ``ref`` points at a bare ``$ref`` alias.
+
+        ``UserAlias: {$ref: User}`` reuses ``User`` instead of emitting an
+        identical ``UserAlias`` class, and registers ``UserAlias = User`` so
+        the name still exists in the generated models. Chains (``A -> B ->
+        User``) alias every hop to the final model. Returns ``None`` when
+        ``ref`` is not an alias.
+        """
+        target_ref = self._schema_resolver().alias_target(ref.ref)
+        if target_ref is None:
+            return None
+        # Follows the whole chain first, so a $ref cycle raises here.
+        self._resolve_reference(ref)
+        target = self.schema_to_type(target_ref, base_name, field_name)
+        if target.name is None or target.name not in self.types:
+            return target
+        self._ref_type_names[ref.ref] = target.name
+        alias_name = sanitize_identifier(ref.ref.rsplit('/', 1)[-1])
+        if alias_name != target.name and alias_name not in self.types:
+            self.types[alias_name] = Type(
+                reference=ref.ref,
+                name=alias_name,
+                type='root',
+                annotation_ast=_name(target.name),
+                implementation_ast=ast.Assign(
+                    targets=[ast.Name(id=alias_name, ctx=ast.Store())],
+                    value=_name(target.name),
+                ),
+                dependencies={target.name},
+            )
+        return target
 
     def _schema_to_type_uncached(
         self,

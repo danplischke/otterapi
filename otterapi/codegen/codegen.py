@@ -162,6 +162,9 @@ def _topo_sort_by_base_classes(
 
     def base_deps(t: object) -> set[str]:
         impl = t.implementation_ast  # type: ignore[attr-defined]
+        if isinstance(impl, ast.Assign) and isinstance(impl.value, ast.Name):
+            # ``Alias = Model`` needs ``Model`` defined first, like a base.
+            return {impl.value.id} & name_to_type.keys()
         if not isinstance(impl, ast.ClassDef):
             return set()
         return {

@@ -175,3 +175,69 @@ class TestSchemaResolverChainingAndCycles:
         tg = TypeGenerator(openapi=doc)
         assert tg._discriminator_is_literal(doc.components.schemas['Tagged']) is False
         assert tg._collect_discriminator_tags() == {}
+
+
+def test_schema_alias_chain_reuses_the_target_model(tmp_path):
+    """``UserAlias: {$ref: User}`` is ``UserAlias = User``, not a copy (#61)."""
+    import ast
+    import importlib
+
+    from otterapi.tests.helpers import generate_package
+
+    def ref(name: str) -> dict:
+        return {'$ref': f'#/components/schemas/{name}'}
+
+    spec = {
+        'openapi': '3.1.0',
+        'info': {'title': 'T', 'version': '1'},
+        'paths': {
+            '/u': {
+                'get': {
+                    'operationId': 'getUsers',
+                    'responses': {
+                        '200': {
+                            'description': 'ok',
+                            'content': {
+                                'application/json': {
+                                    'schema': {
+                                        'type': 'array',
+                                        'items': {
+                                            'anyOf': [
+                                                ref('A'),
+                                                ref('Holder'),
+                                                ref('User'),
+                                            ]
+                                        },
+                                    }
+                                }
+                            },
+                        }
+                    },
+                }
+            }
+        },
+        'components': {
+            'schemas': {
+                'User': {'type': 'object', 'properties': {'id': {'type': 'string'}}},
+                'UserAlias': ref('User'),
+                'B': ref('UserAlias'),
+                'A': ref('B'),
+                'Holder': {
+                    'type': 'object',
+                    'properties': {'u': ref('UserAlias'), 'v': ref('User')},
+                },
+            }
+        },
+    }
+    pkg = generate_package(tmp_path, 'alias_chain', spec, base_url='https://x.test')
+    models = importlib.import_module('alias_chain.models')
+    tree = ast.parse(open(models.__file__, encoding='utf-8').read())
+    classes = [n.name for n in tree.body if isinstance(n, ast.ClassDef)]
+    assert 'User' in classes
+    assert not {'UserAlias', 'A', 'B'} & set(classes)
+    assert models.UserAlias is models.A is models.B is models.User
+    assert pkg.UserAlias is models.User
+    holder = models.Holder.model_validate({'u': {'id': '1'}, 'v': {'id': '2'}})
+    assert type(holder.u) is type(holder.v) is models.User
+    endpoints = importlib.import_module('alias_chain.endpoints')
+    assert endpoints.get_users.__annotations__['return'] == 'list[User | Holder]'

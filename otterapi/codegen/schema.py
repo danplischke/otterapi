@@ -452,6 +452,17 @@ class SchemaResolver:
         self._cache[ref_str] = result
         return result
 
+    def alias_target(self, ref: str) -> Reference | None:
+        """The ``$ref`` the schema at ``ref`` consists of, if it is a bare alias.
+
+        ``UserAlias: {$ref: '#/components/schemas/User'}`` gives the reference
+        to ``User``; any other schema gives ``None``.
+        """
+        if not ref.startswith('#/'):
+            return None
+        target, _ = self._resolve_local_reference(ref)
+        return target if isinstance(target, Reference) else None
+
     def resolve_component(
         self,
         item_or_ref: Any,
