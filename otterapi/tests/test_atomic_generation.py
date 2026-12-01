@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -327,7 +328,7 @@ class TestOutputErrors:
         blocker.write_text('', encoding='utf-8')
         with pytest.raises(OutputError) as exc:
             generate(spec, blocker / 'client', format_output=False)
-        assert str(blocker / 'client') in str(exc.value)
+        assert exc.value.output_path == str(blocker / 'client')
         assert isinstance(exc.value.__cause__, OSError)
 
     def test_failure_writing_a_later_file_is_an_output_error(
@@ -349,6 +350,7 @@ class TestOutputErrors:
 
 
 class TestRollbackIsBestEffort:
+    @pytest.mark.skipif(sys.platform == 'win32', reason='needs POSIX permission bits')
     def test_one_unrestorable_file_does_not_lose_the_rest(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ):
@@ -390,6 +392,7 @@ class TestRollbackIsBestEffort:
         assert 'could not fully roll back' in caplog.text.lower()
         assert 'blocked' in caplog.text
 
+    @pytest.mark.skipif(sys.platform == 'win32', reason='needs POSIX permission bits')
     def test_unreadable_file_in_output_is_an_output_error(self, tmp_path: Path):
         from otterapi.exceptions import OutputError
 
