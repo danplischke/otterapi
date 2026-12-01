@@ -462,6 +462,47 @@ class TestPathParams:
         mod.get_item(status_enum.ACTIVE, client=rec.bind(mod.Client()))
         assert rec.url.raw_path == b'/items/active'
 
+    @pytest.mark.parametrize(
+        ('style', 'explode', 'expected'),
+        [
+            ('label', False, b'/items/.a,b'),
+            ('label', True, b'/items/.a.b'),
+            ('matrix', False, b'/items/;ids=a,b'),
+            ('matrix', True, b'/items/;ids=a;ids=b'),
+        ],
+    )
+    def test_array_path_param_styles(
+        self, tmp_path: Path, style: str, explode: bool, expected: bytes
+    ):
+        """Exploded label/matrix arrays repeat the style separator (OAS style table)."""
+        spec = _spec(
+            {
+                '/items/{ids}': {
+                    'get': {
+                        'operationId': 'getItems',
+                        'parameters': [
+                            {
+                                'name': 'ids',
+                                'in': 'path',
+                                'required': True,
+                                'style': style,
+                                'explode': explode,
+                                'schema': {
+                                    'type': 'array',
+                                    'items': {'type': 'string'},
+                                },
+                            }
+                        ],
+                        'responses': _OK,
+                    }
+                }
+            }
+        )
+        mod = _generate(tmp_path, spec, f'wire_path_{style}_{explode}'.lower())
+        rec = Recorder()
+        mod.get_items(['a', 'b'], client=rec.bind(mod.Client()))
+        assert rec.url.raw_path == expected
+
 
 # ---------------------------------------------------------------------------
 # Request bodies
