@@ -6,6 +6,7 @@ This module provides utilities for:
 - Resolving $ref references and managing schema lookups in OpenAPI documents
 """
 
+import functools
 import json
 import logging
 from pathlib import Path
@@ -377,6 +378,21 @@ class SchemaLoader:
 # =============================================================================
 
 
+def _unescape_pointer_token(token: str) -> str:
+    """Decode a JSON Pointer reference token (RFC 6901: ``~1`` is ``/``, ``~0`` is ``~``)."""
+    return token.replace('~1', '/').replace('~0', '~')
+
+
+@functools.cache
+def _schema_keyword_fields(model: type[Schema]) -> dict[str, str]:
+    """Map each subschema-holding keyword of ``model`` to its attribute name."""
+    return {
+        (field.alias or attr): attr
+        for attr, field in model.model_fields.items()
+        if 'Schema' in str(field.annotation)
+    }
+
+
 class SchemaResolver:
     """Resolves $ref references and manages schema lookups in OpenAPI documents.
 
@@ -590,14 +606,23 @@ class SchemaResolver:
 
         path_parts = ref[2:].split('/')
 
-        # Currently only support components/schemas/<name> references
         if (
-            len(path_parts) == 3
+            len(path_parts) >= 3
             and path_parts[0] == 'components'
             and path_parts[1] == 'schemas'
         ):
-            schema_name = path_parts[2]
-            return self._get_component_schema(schema_name, ref)
+            schema_name = _unescape_pointer_token(path_parts[2])
+            schema, name = self._get_component_schema(schema_name, ref)
+            if len(path_parts) == 3:
+                return schema, name
+            return self._walk_schema_pointer(schema, name, path_parts[3:], ref)
+
+        if path_parts[0] == 'definitions':
+            raise SchemaReferenceError(
+                ref,
+                'OpenAPI 3 documents have no root #/definitions (that is Swagger '
+                '2.0); point at #/components/schemas/... instead.',
+            )
 
         # Support components/parameters references
         if (
@@ -625,6 +650,56 @@ class SchemaResolver:
             ref,
             'Unsupported reference path. Only #/components/schemas/... is currently supported.',
         )
+
+    @staticmethod
+    def _walk_schema_pointer(
+        schema: Schema | Reference | bool,
+        name: str | None,
+        tokens: list[str],
+        ref: str,
+    ) -> tuple[Schema | Reference | bool, str | None]:
+        """Follow the JSON Pointer ``tokens`` from a component schema.
+
+        Each schema keyword (``definitions``, ``properties``, ``allOf``, ...)
+        is followed by the key or index it holds. The result is named after the
+        component plus the keys and indices passed through
+        (``Order/definitions/lineItem`` -> ``OrderLineItem``), so it can't
+        collide with another component's nested schema.
+        """
+        from otterapi.codegen.utils import capitalize
+
+        def fail(reason: str) -> SchemaReferenceError:
+            return SchemaReferenceError(ref, f'Cannot resolve reference: {reason}')
+
+        current: Any = schema
+        name_parts = [name or '']
+        it = iter(_unescape_pointer_token(token) for token in tokens)
+        for keyword in it:
+            if not isinstance(current, Schema):
+                raise fail(f'{keyword!r} is not inside a schema object')
+            field = _schema_keyword_fields(type(current)).get(keyword)
+            if field is None:
+                raise fail(f'{keyword!r} is not a supported schema keyword')
+            current = getattr(current, field)
+            if isinstance(current, dict):
+                key = next(it, None)
+                if key is None or key not in current:
+                    raise fail(f'{keyword!r} has no entry {key!r}')
+                current = current[key]
+                if keyword not in ('definitions', '$defs', 'properties'):
+                    name_parts.append(capitalize(keyword))
+                name_parts.append(capitalize(key))
+            elif isinstance(current, list):
+                index = next(it, None)
+                if index is None or not index.isdigit() or int(index) >= len(current):
+                    raise fail(f'{keyword!r} has no item {index!r}')
+                current = current[int(index)]
+                name_parts.extend((capitalize(keyword), index))
+            elif current is None:
+                raise fail(f'the schema has no {keyword!r}')
+            else:
+                name_parts.append(capitalize(keyword))
+        return current, SchemaResolver._sanitize_name(''.join(name_parts))
 
     def _get_component_schema(
         self, schema_name: str, ref: str

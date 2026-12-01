@@ -251,6 +251,30 @@ class TestStrictParsing:
         assert bag.any_list == [1, 'two']
         assert 'Boolean `false` schema' in caplog.text
 
+    @pytest.mark.parametrize('version', ['3.1.0', '3.2.0'])
+    def test_draft07_definitions_keyword(self, version):
+        """Draft-07 ``definitions`` is accepted alongside ``$defs`` (codat, #61)."""
+        doc = _parse(
+            _doc(
+                version,
+                components={
+                    'schemas': {
+                        'Order': {
+                            'type': 'object',
+                            'properties': {
+                                'line': {
+                                    '$ref': '#/components/schemas/Order/definitions/line'
+                                }
+                            },
+                            'definitions': {'line': {'type': 'string'}},
+                        }
+                    }
+                },
+            )
+        )
+        definitions = doc.components.schemas['Order'].definitions
+        assert definitions['line'].type.value == 'string'
+
     def test_false_schema_warns_once_per_component(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ):
