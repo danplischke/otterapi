@@ -6,6 +6,7 @@ from OpenAPI specifications.
 
 import json
 import logging
+import re
 import traceback
 from pathlib import Path
 from typing import Annotated, Any
@@ -14,6 +15,7 @@ import typer
 import yaml
 from rich.console import Console
 from rich.logging import RichHandler
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.syntax import Syntax
@@ -21,7 +23,12 @@ from rich.table import Table
 
 from otterapi.codegen.codegen import Codegen
 from otterapi.codegen.schema import SchemaLoader
-from otterapi.config import CodegenConfig, DocumentConfig, get_config
+from otterapi.config import (
+    CodegenConfig,
+    DocumentConfig,
+    create_default_config,
+    get_config,
+)
 from otterapi.exceptions import OtterAPIError, SchemaLoadError, SchemaValidationError
 
 console = Console()
@@ -38,7 +45,7 @@ def _commented_optional_sections() -> str:
     return """
 # ----------------------------------------------------------------------
 # Optional sections -- uncomment to enable. See the README for details:
-#   https://github.com/danplischke/otter
+#   https://github.com/danplischke/otterapi
 # ----------------------------------------------------------------------
 
 # documents:
@@ -87,15 +94,20 @@ def _commented_optional_sections() -> str:
 """
 
 
+def _print_version() -> None:
+    """Print the installed OtterAPI version."""
+    from otterapi import __version__
+
+    if __version__ == 'unknown':
+        console.print('otterapi version: [dim]unknown (development)[/dim]')
+    else:
+        console.print(f'otterapi version: [bold]{__version__}[/bold]')
+
+
 def _version_callback(value: bool) -> None:
     """Print version and exit if --version flag is passed."""
     if value:
-        try:
-            from otterapi._version import version as ver
-
-            console.print(f'otterapi version: [bold]{ver}[/bold]')
-        except ImportError:
-            console.print('otterapi version: [dim]unknown (development)[/dim]')
+        _print_version()
         raise typer.Exit()
 
 
@@ -166,7 +178,7 @@ def _resolve_codegen_config(
     try:
         resolved = get_config(config)
     except FileNotFoundError as e:
-        error_console.print(f'[red]Error:[/red] {e}')
+        error_console.print(f'[red]Error:[/red] {escape(str(e))}')
         error_console.print(
             '\n[dim]Hint: Run [bold]otter init[/bold] to create a configuration file,[/dim]'
         )
@@ -176,8 +188,14 @@ def _resolve_codegen_config(
         raise typer.Exit(1)
 
     if base_url:
-        for document in resolved.documents:
-            document.base_url = base_url
+        resolved = resolved.model_copy(
+            update={
+                'documents': [
+                    document.model_copy(update={'base_url': base_url})
+                    for document in resolved.documents
+                ]
+            }
+        )
     return resolved
 
 
@@ -212,12 +230,12 @@ def _generate_document(
         generated_files = codegen.generate()
         progress.update(
             task,
-            description=f'Code generation completed for {document_config.source}!',
+            description=f'Code generation completed for {escape(document_config.source)}!',
         )
 
         console.print('[dim]Generated files:[/dim]')
         for file_path in generated_files:
-            console.print(f'  - {file_path}')
+            console.print(f'  - {escape(str(file_path))}')
 
 
 @app.command()
@@ -225,7 +243,7 @@ def generate(
     config: Annotated[
         str | None,
         typer.Option(
-            '--config', '-c', help='Path to configuration file (YAML or JSON)'
+            '--config', '-c', help='Path to configuration file (YAML, JSON, or TOML)'
         ),
     ] = None,
     source: Annotated[
@@ -295,16 +313,105 @@ def generate(
 
         console.print('\n[green]✓[/green] Code generation completed!')
 
+    except typer.Exit:
+        # Raised after a message was already printed (e.g. --source without
+        # --output); the generic handler below would print "Error: 1".
+        raise
     except OtterAPIError as e:
-        error_console.print(f'[red]Error:[/red] {e.message}')
+        error_console.print(f'[red]Error:[/red] {escape(e.message)}')
         if debug:
             traceback.print_exc()
         raise typer.Exit(1)
     except Exception as e:
-        error_console.print(f'[red]Error:[/red] {str(e)}')
+        error_console.print(f'[red]Error:[/red] {escape(str(e))}')
         if debug:
             traceback.print_exc()
         raise typer.Exit(1)
+
+
+_TOML_BARE_KEY = re.compile(r'[A-Za-z0-9_-]+')
+
+
+def _toml_key(key: Any) -> str:
+    """Render a TOML key, quoting it unless it is a valid bare key."""
+    key = str(key)
+    return key if _TOML_BARE_KEY.fullmatch(key) else _toml_string(key)
+
+
+def _toml_string(value: str) -> str:
+    """Render ``value`` as a TOML basic string.
+
+    JSON string escapes are not a subset of TOML's: ASCII-only JSON spells a
+    non-BMP character as a surrogate pair, which TOML rejects.  With
+    ``ensure_ascii=False`` JSON escapes only quotes, backslashes and
+    U+0000-U+001F, all in forms TOML accepts, but leaves DEL raw, which TOML
+    forbids in a basic string, so DEL is escaped by hand.
+    """
+    return json.dumps(value, ensure_ascii=False).replace('\x7f', '\\u007f')
+
+
+def _without_none(value: list[Any] | tuple[Any, ...]) -> list[Any]:
+    """Drop ``None`` items: TOML has no null, as for ``None`` table values."""
+    return [item for item in value if item is not None]
+
+
+def _format_toml_value(value: Any) -> str:
+    """Format a value as an inline TOML literal (arrays and inline tables too)."""
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, dict):
+        items = ', '.join(
+            f'{_toml_key(k)} = {_format_toml_value(v)}'
+            for k, v in value.items()
+            if v is not None
+        )
+        return f'{{ {items} }}' if items else '{}'
+    if isinstance(value, (list, tuple)):
+        return (
+            '[' + ', '.join(_format_toml_value(v) for v in _without_none(value)) + ']'
+        )
+    return _toml_string(str(value))
+
+
+def _is_table_array(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(isinstance(item, dict) for item in value)
+    )
+
+
+def _render_toml_table(header: str, data: dict[str, Any], lines: list[str]) -> None:
+    """Append ``data`` as the TOML table ``header`` (and its sub-tables)."""
+    # TOML has no null; an unset value is simply left out.
+    data = {
+        k: _without_none(v) if isinstance(v, (list, tuple)) else v
+        for k, v in data.items()
+        if v is not None
+    }
+    # Plain key/values must precede any sub-table header, or they would be
+    # parsed as members of that sub-table.
+    for key, value in data.items():
+        if not (isinstance(value, dict) and value) and not _is_table_array(value):
+            lines.append(f'{_toml_key(key)} = {_format_toml_value(value)}')
+    for key, value in data.items():
+        child = f'{header}.{_toml_key(key)}'
+        if isinstance(value, dict) and value:
+            lines.extend(('', f'[{child}]'))
+            _render_toml_table(child, value, lines)
+        elif _is_table_array(value):
+            for item in value:
+                lines.extend(('', f'[[{child}]]'))
+                _render_toml_table(child, item, lines)
+
+
+def _render_toml_config(config_data: dict[str, Any]) -> str:
+    """Render a config dict as a ``[tool.otterapi]`` TOML document."""
+    lines = ['[tool.otterapi]']
+    _render_toml_table('tool.otterapi', config_data, lines)
+    return '\n'.join(lines) + '\n'
 
 
 @app.command()
@@ -325,6 +432,7 @@ def init(
         otter init
         otter init otter.yaml
         otter init config.json --force
+        otter init otter.toml
     """
     config_path = Path(path)
 
@@ -337,23 +445,30 @@ def init(
 
     console.print(Panel('[bold]OtterAPI Configuration Setup[/bold]'))
 
+    defaults = create_default_config()
+    default_doc = defaults['documents'][0]
+
     # Get source
     source = typer.prompt(
         '\nOpenAPI specification source (URL or file path)',
-        default='https://petstore3.swagger.io/api/v3/openapi.json',
+        default=default_doc['source'],
     )
 
     # Get output directory
-    output = typer.prompt('Output directory for generated code', default='./client')
+    output = typer.prompt(
+        'Output directory for generated code', default=default_doc['output']
+    )
 
     # Get models file name
-    models_file = typer.prompt('Models file name', default='models.py')
+    models_file = typer.prompt('Models file name', default=default_doc['models_file'])
 
     # Get endpoints file name
-    endpoints_file = typer.prompt('Endpoints file name', default='endpoints.py')
+    endpoints_file = typer.prompt(
+        'Endpoints file name', default=default_doc['endpoints_file']
+    )
 
     # Build config
-    config_data = {
+    config_data: dict[str, Any] = {
         'documents': [
             {
                 'source': source,
@@ -372,20 +487,28 @@ def init(
 
     # Write config file
     config_path.parent.mkdir(parents=True, exist_ok=True)
+    suffix = config_path.suffix.lower()
 
-    if path.endswith('.json'):
+    if suffix == '.json':
         content = json.dumps(config_data, indent=2)
+        lexer = 'json'
+    elif suffix == '.toml':
+        content = _render_toml_config(config_data)
+        lexer = 'toml'
     else:
         content = yaml.dump(config_data, default_flow_style=False, sort_keys=False)
         # Append commented-out scaffolds for the optional sections so users can
         # discover them by editing instead of cross-referencing the README.
         content += _commented_optional_sections()
+        lexer = 'yaml'
 
-    config_path.write_text(content)
+    config_path.write_text(content, encoding='utf-8')
 
-    console.print(f'\n[green]✓[/green] Configuration saved to {config_path}')
+    console.print(
+        f'\n[green]✓[/green] Configuration saved to {escape(str(config_path))}'
+    )
     console.print('\n[dim]Preview:[/dim]')
-    syntax = Syntax(content, 'yaml' if not path.endswith('.json') else 'json')
+    syntax = Syntax(content, lexer)
     console.print(syntax)
 
     console.print(
@@ -450,15 +573,17 @@ def _load_schema_for_validation(source: str, progress, task):
         return schema
     except SchemaLoadError as e:
         progress.stop()
-        error_console.print(f'[red]✗ Failed to load schema:[/red] {e.message}')
+        error_console.print(f'[red]✗ Failed to load schema:[/red] {escape(e.message)}')
         raise typer.Exit(1)
     except SchemaValidationError as e:
         progress.stop()
-        error_console.print(f'[red]✗ Schema validation failed:[/red] {e.message}')
+        error_console.print(
+            f'[red]✗ Schema validation failed:[/red] {escape(e.message)}'
+        )
         raise typer.Exit(1)
     except Exception as e:
         progress.stop()
-        error_console.print(f'[red]✗ Error:[/red] {str(e)}')
+        error_console.print(f'[red]✗ Error:[/red] {escape(str(e))}')
         raise typer.Exit(1)
 
 
@@ -466,7 +591,7 @@ def _print_validation_report(
     source: str, info: dict[str, Any], warnings: list[str], verbose: bool
 ) -> None:
     """Print the schema summary table and any operationId warnings."""
-    console.print(f'\n[green]✓[/green] Schema is valid: {source}\n')
+    console.print(f'\n[green]✓[/green] Schema is valid: {escape(source)}\n')
 
     if verbose or info:
         table = Table(title='Schema Information')
@@ -481,7 +606,7 @@ def _print_validation_report(
     if warnings:
         console.print(f'\n[yellow]⚠ {len(warnings)} warning(s):[/yellow]')
         for warning in warnings[:10]:  # Show first 10
-            console.print(f'  - {warning}')
+            console.print(f'  - {escape(warning)}')
         if len(warnings) > 10:
             console.print(f'  ... and {len(warnings) - 10} more')
 
@@ -508,7 +633,7 @@ def validate(
         TextColumn('[progress.description]{task.description}'),
         console=console,
     ) as progress:
-        task = progress.add_task(f'Loading {source}...', total=None)
+        task = progress.add_task(f'Loading {escape(source)}...', total=None)
 
         schema = _load_schema_for_validation(source, progress, task)
 
@@ -523,12 +648,7 @@ def validate(
 @app.command()
 def version() -> None:
     """Show the version of OtterAPI."""
-    try:
-        from otterapi._version import version as ver
-
-        console.print(f'otterapi version: [bold]{ver}[/bold]')
-    except ImportError:
-        console.print('otterapi version: [dim]unknown (development)[/dim]')
+    _print_version()
 
 
 if __name__ == '__main__':

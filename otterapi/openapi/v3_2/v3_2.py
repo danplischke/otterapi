@@ -359,7 +359,9 @@ class Schema(LenientRefModel):
     dynamicRef: str | None = Field(None, alias='$dynamicRef')
     vocabulary: dict[str, bool] | None = Field(None, alias='$vocabulary')
     comment: str | None = Field(None, alias='$comment')
-    defs: dict[str, Schema | Reference] | None = Field(None, alias='$defs')
+    defs: dict[str, Schema | Reference | bool] | None = Field(None, alias='$defs')
+    # Draft-07 predecessor of ``$defs``; still common in 3.1 specs (codat).
+    definitions: dict[str, Schema | Reference | bool] | None = None
 
     # Validation vocabulary
     title: str | None = None
@@ -387,35 +389,35 @@ class Schema(LenientRefModel):
     type: Type | list[Type] | None = None
 
     # Composition keywords
-    not_: Schema | Reference | None = Field(None, alias='not')
-    allOf: list[Schema | Reference] | None = None
-    oneOf: list[Schema | Reference] | None = None
-    anyOf: list[Schema | Reference] | None = None
+    not_: Schema | Reference | bool | None = Field(None, alias='not')
+    allOf: list[Schema | Reference | bool] | None = None
+    oneOf: list[Schema | Reference | bool] | None = None
+    anyOf: list[Schema | Reference | bool] | None = None
 
     # Conditional keywords
-    if_: Schema | Reference | None = Field(None, alias='if')
-    then: Schema | Reference | None = None
-    else_: Schema | Reference | None = Field(None, alias='else')
-    dependentSchemas: dict[str, Schema | Reference] | None = None
+    if_: Schema | Reference | bool | None = Field(None, alias='if')
+    then: Schema | Reference | bool | None = None
+    else_: Schema | Reference | bool | None = Field(None, alias='else')
+    dependentSchemas: dict[str, Schema | Reference | bool] | None = None
 
     # Array keywords
-    items: Schema | Reference | None = None
-    prefixItems: list[Schema | Reference] | None = None
-    contains: Schema | Reference | None = None
+    items: Schema | Reference | bool | None = None
+    prefixItems: list[Schema | Reference | bool] | None = None
+    contains: Schema | Reference | bool | None = None
     unevaluatedItems: Schema | Reference | bool | None = None
 
     # Object keywords
-    properties: dict[str, Schema | Reference] | None = None
+    properties: dict[str, Schema | Reference | bool] | None = None
     additionalProperties: Schema | Reference | bool | None = True
-    patternProperties: dict[str, Schema | Reference] | None = None
-    propertyNames: Schema | Reference | None = None
+    patternProperties: dict[str, Schema | Reference | bool] | None = None
+    propertyNames: Schema | Reference | bool | None = None
     unevaluatedProperties: Schema | Reference | bool | None = None
 
     # String and content keywords
     format: str | None = None
     contentMediaType: str | None = None
     contentEncoding: str | None = None
-    contentSchema: Schema | Reference | None = None
+    contentSchema: Schema | Reference | bool | None = None
 
     # Metadata
     description: str | None = None
@@ -509,7 +511,7 @@ class Components(LenientRefModel):
     schemas: (
         dict[
             Annotated[str, StringConstraints(pattern=r'^[a-zA-Z0-9\.\-_]+$')],
-            Schema | Reference,
+            Schema | Reference | bool,
         ]
         | None
     ) = None
@@ -604,10 +606,10 @@ class MediaType(LenientRefModel):
     model_config = ConfigDict(extra='allow')
 
     description: str | None = None
-    schema_: Schema | Reference | None = Field(None, alias='schema')
+    schema_: Schema | Reference | bool | None = Field(None, alias='schema')
     # Since 3.2: the schema of each item of a sequential media type
     # (``application/jsonl``, ``text/event-stream``, ``multipart/mixed``, ...).
-    itemSchema: Schema | Reference | None = None
+    itemSchema: Schema | Reference | bool | None = None
     example: Any | None = None
     examples: dict[str, Example | Reference] | None = None
     encoding: dict[str, Encoding] | None = None
@@ -627,7 +629,7 @@ class Header(LenientRefModel):
     style: ParameterStyle | None = ParameterStyle.simple
     explode: bool | None = None
     allowReserved: bool | None = False
-    schema_: Schema | Reference | None = Field(None, alias='schema')
+    schema_: Schema | Reference | bool | None = Field(None, alias='schema')
     content: dict[str, MediaType] | None = None
     example: Any | None = None
     examples: dict[str, Example | Reference] | None = None
@@ -741,7 +743,7 @@ class Parameter(LenientRefModel):
     style: str | None = None
     explode: bool | None = None
     allowReserved: bool | None = False
-    schema_: Schema | Reference | None = Field(None, alias='schema')
+    schema_: Schema | Reference | bool | None = Field(None, alias='schema')
     content: dict[str, MediaType] | None = None
     example: Any | None = None
     examples: dict[str, Example | Reference] | None = None

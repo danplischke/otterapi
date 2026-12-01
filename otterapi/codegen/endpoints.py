@@ -17,12 +17,12 @@ from __future__ import annotations
 import ast
 import copy
 import re
-import textwrap
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Literal, Self, TypedDict
 
+from otterapi.codegen._body_builder import BodyStatementBuilder, clean_docstring
 from otterapi.codegen.ast_utils import (
     HTTP_MODULE,
     ImportDict,
@@ -37,6 +37,7 @@ from otterapi.codegen.ast_utils import (
     _subscript,
     _union_expr,
     annotation_includes_none,
+    merge_imports,
 )
 from otterapi.codegen.pagination import PaginationMethodConfig
 from otterapi.config import PaginationStyle
@@ -107,7 +108,9 @@ class _StyleSpec:
     fetcher: str
 
 
-_STYLES: dict[PaginationStyle, _StyleSpec] = {
+# Keyed by ``str``: ``PaginationStyle`` is a ``StrEnum``, so a member and its
+# plain value look up the same entry.
+_STYLES: dict[str, _StyleSpec] = {
     PaginationStyle.OFFSET: _StyleSpec(
         'offset', 'int', 0, lambda c: c.offset_param, lambda c: c.limit_param,
         'offset', 'fetch_offset_page',
@@ -126,7 +129,7 @@ _STYLES: dict[PaginationStyle, _StyleSpec] = {
 def _style_spec(pagination_style: PaginationStyle | str | None) -> _StyleSpec | None:
     if pagination_style is None:
         return None
-    return _STYLES[PaginationStyle(pagination_style)]
+    return _STYLES[pagination_style]
 
 
 def pagination_start_knob(
@@ -222,21 +225,6 @@ def _flattened_values(fields: list, merge_fields: ast.expr | None) -> ast.expr:
     return _call(func=_name('merge_body_fields'), args=[values, merge_fields])
 
 
-def clean_docstring(docstring: str) -> str:
-    """Clean and normalize a docstring by removing excess indentation.
-
-    Adds leading and trailing newlines to create blank lines before and
-    after the docstring content when rendered.
-
-    Args:
-        docstring: The raw docstring to clean.
-
-    Returns:
-        A cleaned docstring with normalized indentation and surrounding newlines.
-    """
-    return '\n' + textwrap.dedent(f'\n{docstring}\n').strip() + '\n'
-
-
 # =============================================================================
 # Function Signature Building
 # =============================================================================
@@ -299,10 +287,7 @@ class FunctionSignatureBuilder:
 
     def _merge_imports(self, imports: ImportDict) -> None:
         """Merge imports from another ImportDict."""
-        for module, names in imports.items():
-            if module not in self._imports:
-                self._imports[module] = set()
-            self._imports[module].update(names)
+        merge_imports(self._imports, imports)
 
     def add_parameters(self, parameters: list[Parameter] | None) -> Self:
         """Add endpoint parameters to the signature.
@@ -336,9 +321,7 @@ class FunctionSignatureBuilder:
                 # The OpenAPI schema may already encode nullability (nullable:true
                 # or type:[..., null]), in which case schema_to_type emits
                 # `T | None` and we must not add a second `| None`.
-                from otterapi.codegen.types import _binop_includes_none
-
-                if _binop_includes_none(annotation):
+                if annotation_includes_none(annotation):
                     optional_annotation = annotation
                 else:
                     optional_annotation = _union_expr(
@@ -547,6 +530,22 @@ class ParameterASTBuilder:
         )
 
     @staticmethod
+    def build_cookie_params(parameters: list[Parameter]) -> ast.Dict | None:
+        """Build a dictionary AST node for cookie parameters.
+
+        Creates an AST Dict node mapping cookie parameter names to their values.
+        Only includes parameters where location == 'cookie'.
+        """
+        cookie_params = [p for p in parameters if p.location == 'cookie']
+        if not cookie_params:
+            return None
+
+        return ast.Dict(
+            keys=[ast.Constant(value=param.name) for param in cookie_params],
+            values=[_name(param.name_sanitized) for param in cookie_params],
+        )
+
+    @staticmethod
     def build_path_expr(path: str, parameters: list[Parameter]) -> ast.expr:
         """Build an f-string or constant for the request path.
 
@@ -616,28 +615,39 @@ class ParameterASTBuilder:
 
     @staticmethod
     def build_param_styles(parameters: list[Parameter]) -> ast.Dict | None:
-        """Build the ``param_styles`` mapping for non-default query parameters.
+        """Build the ``param_styles`` mapping for non-default parameters.
 
-        Returns ``None`` when every query parameter uses the OpenAPI default
-        (``form``/``explode=true``), so the common case emits no extra keyword.
+        The mapping is nested per location (``{'query': {name: (style,
+        explode)}}``) because OpenAPI only requires ``name`` to be unique
+        within a location: a query and a header parameter may share one.
+
+        Returns ``None`` when every query, header, and cookie parameter uses
+        its OpenAPI default style, so the common case emits no extra keyword.
         """
-        deviating = [
-            p for p in parameters if p.location == 'query' and not p.uses_default_style
-        ]
-        if not deviating:
+        by_location: dict[str, list[Parameter]] = {}
+        for p in parameters:
+            if p.location in ('query', 'header', 'cookie') and not p.uses_default_style:
+                by_location.setdefault(p.location, []).append(p)
+        if not by_location:
             return None
 
         return ast.Dict(
-            keys=[ast.Constant(value=p.name) for p in deviating],
+            keys=[ast.Constant(value=location) for location in by_location],
             values=[
-                ast.Tuple(
-                    elts=[
-                        ast.Constant(value=p.style),
-                        ast.Constant(value=p.explode),
+                ast.Dict(
+                    keys=[ast.Constant(value=p.name) for p in deviating],
+                    values=[
+                        ast.Tuple(
+                            elts=[
+                                ast.Constant(value=p.style),
+                                ast.Constant(value=p.explode),
+                            ],
+                            ctx=ast.Load(),
+                        )
+                        for p in deviating
                     ],
-                    ctx=ast.Load(),
                 )
-                for p in deviating
+                for deviating in by_location.values()
             ],
         )
 
@@ -698,11 +708,7 @@ class ParameterASTBuilder:
                 if body.type and body.type.annotation_ast
                 else _name('Any')
             )
-            keywords: list[ast.keyword] = []
-            if not body.exclude_unset:
-                keywords.append(
-                    ast.keyword(arg='exclude_unset', value=ast.Constant(value=False))
-                )
+            keywords = _exclude_unset_off_keywords(body)
             if not body.required:
                 keywords.append(
                     ast.keyword(arg='optional', value=ast.Constant(value=True))
@@ -736,20 +742,22 @@ class ParameterASTBuilder:
                 orelse=ast.Constant(value=None),
             )
 
+        def _runtime_dump(helper: str) -> ast.expr:
+            """``helper(body)``, passing ``exclude_unset=False`` when it is off."""
+            return _call(
+                func=_name(helper),
+                args=[_name(body_name)],
+                keywords=_exclude_unset_off_keywords(body),
+            )
+
         body_expr: ast.expr
         if body.is_json and body.type and body.type.type in ('model', 'root'):
             body_expr = _body_value()
+        elif body.is_json and body.type and body.flattened_fields is None:
+            # A union or array body holds models but has no model_dump itself.
+            body_expr = _runtime_dump('dump_json_body')
         elif body.is_multipart:
-            keywords: list[ast.keyword] = []
-            if not body.exclude_unset:
-                keywords.append(
-                    ast.keyword(arg='exclude_unset', value=ast.Constant(value=False))
-                )
-            body_expr = _call(
-                func=_name('build_multipart_body'),
-                args=[_name(body_name)],
-                keywords=keywords,
-            )
+            body_expr = _runtime_dump('build_multipart_body')
         elif body.is_form:
             if body.type and body.type.type in ('model', 'root'):
                 body_expr = _body_value()
@@ -759,6 +767,16 @@ class ParameterASTBuilder:
             body_expr = _name(body_name)
 
         return body_expr, body.httpx_param_name
+
+
+def _exclude_unset_off_keywords(body: RequestBodyInfo) -> list[ast.keyword]:
+    """``[exclude_unset=False]`` when the document turns it off, else ``[]``.
+
+    The runtime body helpers default to ``exclude_unset=True``.
+    """
+    if body.exclude_unset:
+        return []
+    return [ast.keyword(arg='exclude_unset', value=ast.Constant(value=False))]
 
 
 @dataclass
@@ -881,10 +899,7 @@ class EndpointFunctionFactory:
 
     def _merge_imports(self, imports: ImportDict) -> None:
         """Merge imports from another ImportDict."""
-        for module, names in imports.items():
-            if module not in self._imports:
-                self._imports[module] = set()
-            self._imports[module].update(names)
+        merge_imports(self._imports, imports)
 
     def build(self) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ImportDict]:
         """Build the endpoint function based on configuration.
@@ -1107,8 +1122,6 @@ class EndpointFunctionFactory:
             [json path]     response = [await] c._request(...)
                             [return / unwrap] [await] c._parse_response(...)
         """
-        from otterapi.codegen._body_builder import BodyStatementBuilder
-
         builder = BodyStatementBuilder()
         if self.config.docs:
             builder.add_docstring(self.config.docs)
@@ -1343,8 +1356,6 @@ class EndpointFunctionFactory:
 
         This combines pagination (to fetch all items) with DataFrame conversion.
         """
-        from otterapi.codegen._body_builder import BodyStatementBuilder
-
         library = self.config.dataframe_library
         return_type_str = (
             _PANDAS_DATAFRAME_ANNOTATION
@@ -1381,8 +1392,6 @@ class EndpointFunctionFactory:
 
         Composed via :class:`BodyStatementBuilder`.
         """
-        from otterapi.codegen._body_builder import BodyStatementBuilder
-
         library = self.config.dataframe_library
         return_type_str = (
             _PANDAS_DATAFRAME_ANNOTATION
@@ -1422,8 +1431,6 @@ class EndpointFunctionFactory:
         :class:`BodyStatementBuilder`; the ``paginate_{offset,cursor,page}``
         call is built by the shared :meth:`_build_pagination_call` helper.
         """
-        from otterapi.codegen._body_builder import BodyStatementBuilder
-
         builder = BodyStatementBuilder()
         if self.config.docs:
             builder.add_docstring(self.config.docs)
@@ -1448,8 +1455,6 @@ class EndpointFunctionFactory:
         iterable and must NOT be awaited — it is consumed with
         ``async for``/``yield from`` instead.
         """
-        from otterapi.codegen._body_builder import BodyStatementBuilder
-
         builder = BodyStatementBuilder()
         if self.config.docs:
             builder.add_docstring(self.config.docs)
@@ -1477,8 +1482,6 @@ class EndpointFunctionFactory:
 
     def _build_page_body(self) -> list[ast.stmt]:
         """Body of a ``_page`` (one page) or ``_pages`` (page iterator) function."""
-        from otterapi.codegen._body_builder import BodyStatementBuilder
-
         builder = BodyStatementBuilder()
         if self.config.docs:
             builder.add_docstring(self.config.docs)
@@ -1587,6 +1590,11 @@ class EndpointFunctionFactory:
         )
         if header_params:
             page_keywords.append(ast.keyword(arg='headers', value=header_params))
+        cookie_params = ParameterASTBuilder.build_cookie_params(
+            self.config.parameters or []
+        )
+        if cookie_params:
+            page_keywords.append(ast.keyword(arg='cookies', value=cookie_params))
         body_keyword = self._build_fetch_page_body_keyword()
         if body_keyword is not None:
             page_keywords.append(body_keyword)
@@ -1741,6 +1749,7 @@ class EndpointFunctionFactory:
         path_expr = ParameterASTBuilder.build_path_expr(self.config.path, parameters)
         query_params = ParameterASTBuilder.build_query_params(parameters)
         header_params = ParameterASTBuilder.build_header_params(parameters)
+        cookie_params = ParameterASTBuilder.build_cookie_params(parameters)
         body_expr, body_param_name = ParameterASTBuilder.build_body_expr(
             self.config.request_body_info
         )
@@ -1761,6 +1770,9 @@ class EndpointFunctionFactory:
 
         if header_params:
             request_keywords.append(ast.keyword(arg='headers', value=header_params))
+
+        if cookie_params:
+            request_keywords.append(ast.keyword(arg='cookies', value=cookie_params))
 
         if body_expr and body_param_name:
             request_keywords.append(ast.keyword(arg=body_param_name, value=body_expr))
@@ -1798,9 +1810,8 @@ def flattened_body_args(
     # referenced enums). Registering the whole set is deliberately optimistic
     # -- write_mod prunes whatever the module ends up not using.
     if body.type:
-        for source in (body.type.annotation_imports, body.type.implementation_imports):
-            for module, names in source.items():
-                imports.setdefault(module, set()).update(names)
+        merge_imports(imports, body.type.annotation_imports)
+        merge_imports(imports, body.type.implementation_imports)
 
     args: list[ast.arg] = []
     kwonlyargs: list[ast.arg] = []

@@ -10,6 +10,7 @@ from typing import Any, Generic, TypeVar
 
 T = TypeVar('T')
 E = TypeVar('E')
+_PageT = TypeVar('_PageT')
 
 logger = logging.getLogger(__name__)
 
@@ -275,6 +276,43 @@ def _request_limit(page_size: int, budget: int | None) -> int:
     return page_size if budget is None else min(page_size, budget)
 
 
+def _build_offset_page(
+    page_cls: Callable[..., _PageT],
+    next_fetcher: Callable[..., Any],
+    data: Any,
+    fetch_page: Callable[..., Any],
+    extract_items: Callable[[Any], list[T]],
+    get_total: Callable[[Any], int | None] | None,
+    *,
+    offset: int,
+    limit: int,
+    page_size: int,
+    budget_before: int | None,
+) -> _PageT:
+    items, total, following = _offset_step(
+        data, extract_items, get_total, offset, limit
+    )
+    budget = None if budget_before is None else budget_before - len(items)
+    if budget is not None and budget <= 0:
+        following = None
+    fetch_next = (
+        partial(
+            next_fetcher,
+            fetch_page,
+            extract_items,
+            get_total,
+            offset=following,
+            page_size=page_size,
+            _budget=budget,
+        )
+        if following is not None
+        else None
+    )
+    return page_cls(
+        items, data, total=total, next_offset=following, fetch_next=fetch_next
+    )
+
+
 def fetch_offset_page(
     fetch_page: Callable[[int, int], Any],
     extract_items: Callable[[Any], list[T]],
@@ -291,24 +329,18 @@ def fetch_offset_page(
     """
     limit = _request_limit(page_size, _budget)
     data = fetch_page(offset, limit)
-    items, total, following = _offset_step(
-        data, extract_items, get_total, offset, limit
+    return _build_offset_page(
+        Page,
+        fetch_offset_page,
+        data,
+        fetch_page,
+        extract_items,
+        get_total,
+        offset=offset,
+        limit=limit,
+        page_size=page_size,
+        budget_before=_budget,
     )
-    budget = None if _budget is None else _budget - len(items)
-    if budget is not None and budget <= 0:
-        following = None
-    fetch_next = None
-    if following is not None:
-        fetch_next = partial(
-            fetch_offset_page,
-            fetch_page,
-            extract_items,
-            get_total,
-            offset=following,
-            page_size=page_size,
-            _budget=budget,
-        )
-    return Page(items, data, total=total, next_offset=following, fetch_next=fetch_next)
 
 
 async def fetch_offset_page_async(
@@ -323,25 +355,17 @@ async def fetch_offset_page_async(
     """Async version of :func:`fetch_offset_page`."""
     limit = _request_limit(page_size, _budget)
     data = await fetch_page(offset, limit)
-    items, total, following = _offset_step(
-        data, extract_items, get_total, offset, limit
-    )
-    budget = None if _budget is None else _budget - len(items)
-    if budget is not None and budget <= 0:
-        following = None
-    fetch_next = None
-    if following is not None:
-        fetch_next = partial(
-            fetch_offset_page_async,
-            fetch_page,
-            extract_items,
-            get_total,
-            offset=following,
-            page_size=page_size,
-            _budget=budget,
-        )
-    return AsyncPage(
-        items, data, total=total, next_offset=following, fetch_next=fetch_next
+    return _build_offset_page(
+        AsyncPage,
+        fetch_offset_page_async,
+        data,
+        fetch_page,
+        extract_items,
+        get_total,
+        offset=offset,
+        limit=limit,
+        page_size=page_size,
+        budget_before=_budget,
     )
 
 
@@ -365,6 +389,45 @@ def _cursor_step(
     return items, total, fetched, following
 
 
+def _build_cursor_page(
+    page_cls: Callable[..., _PageT],
+    next_fetcher: Callable[..., Any],
+    data: Any,
+    fetch_page: Callable[..., Any],
+    extract_items: Callable[[Any], list[T]],
+    get_next_cursor: Callable[[Any], str | None],
+    *,
+    get_total: Callable[[Any], int | None] | None,
+    cursor: str | None,
+    page_size: int,
+    fetched_before: int,
+) -> _PageT:
+    items, total, fetched, following = _cursor_step(
+        data, extract_items, get_next_cursor, get_total, cursor, fetched_before
+    )
+    fetch_next = (
+        partial(
+            next_fetcher,
+            fetch_page,
+            extract_items,
+            get_next_cursor,
+            get_total=get_total,
+            cursor=following,
+            page_size=page_size,
+            _fetched=fetched,
+        )
+        if following is not None
+        else None
+    )
+    return page_cls(
+        items,
+        data,
+        total=total,
+        next_cursor=following,
+        fetch_next=fetch_next,
+    )
+
+
 def fetch_cursor_page(
     fetch_page: Callable[[str | None, int], Any],
     extract_items: Callable[[Any], list[T]],
@@ -377,27 +440,17 @@ def fetch_cursor_page(
 ) -> Page[T, Any]:
     """Fetch one cursor-paginated page."""
     data = fetch_page(cursor, page_size)
-    items, total, fetched, following = _cursor_step(
-        data, extract_items, get_next_cursor, get_total, cursor, _fetched
-    )
-    fetch_next = None
-    if following is not None:
-        fetch_next = partial(
-            fetch_cursor_page,
-            fetch_page,
-            extract_items,
-            get_next_cursor,
-            get_total=get_total,
-            cursor=following,
-            page_size=page_size,
-            _fetched=fetched,
-        )
-    return Page(
-        items,
+    return _build_cursor_page(
+        Page,
+        fetch_cursor_page,
         data,
-        total=total,
-        next_cursor=following,
-        fetch_next=fetch_next,
+        fetch_page,
+        extract_items,
+        get_next_cursor,
+        get_total=get_total,
+        cursor=cursor,
+        page_size=page_size,
+        fetched_before=_fetched,
     )
 
 
@@ -413,27 +466,17 @@ async def fetch_cursor_page_async(
 ) -> AsyncPage[T, Any]:
     """Async version of :func:`fetch_cursor_page`."""
     data = await fetch_page(cursor, page_size)
-    items, total, fetched, following = _cursor_step(
-        data, extract_items, get_next_cursor, get_total, cursor, _fetched
-    )
-    fetch_next = None
-    if following is not None:
-        fetch_next = partial(
-            fetch_cursor_page_async,
-            fetch_page,
-            extract_items,
-            get_next_cursor,
-            get_total=get_total,
-            cursor=following,
-            page_size=page_size,
-            _fetched=fetched,
-        )
-    return AsyncPage(
-        items,
+    return _build_cursor_page(
+        AsyncPage,
+        fetch_cursor_page_async,
         data,
-        total=total,
-        next_cursor=following,
-        fetch_next=fetch_next,
+        fetch_page,
+        extract_items,
+        get_next_cursor,
+        get_total=get_total,
+        cursor=cursor,
+        page_size=page_size,
+        fetched_before=_fetched,
     )
 
 
@@ -455,6 +498,44 @@ def _numbered_step(
     return items, total_pages, following
 
 
+def _build_numbered_page(
+    page_cls: Callable[..., _PageT],
+    next_fetcher: Callable[..., Any],
+    data: Any,
+    fetch_page: Callable[..., Any],
+    extract_items: Callable[[Any], list[T]],
+    get_total_pages: Callable[[Any], int | None] | None,
+    *,
+    get_total: Callable[[Any], int | None] | None,
+    page: int,
+    page_size: int,
+) -> _PageT:
+    items, total_pages, following = _numbered_step(
+        data, extract_items, get_total_pages, page, page_size
+    )
+    fetch_next = (
+        partial(
+            next_fetcher,
+            fetch_page,
+            extract_items,
+            get_total_pages,
+            get_total=get_total,
+            page=following,
+            page_size=page_size,
+        )
+        if following is not None
+        else None
+    )
+    return page_cls(
+        items,
+        data,
+        total=_maybe(get_total, data),
+        total_pages=total_pages,
+        next_page=following,
+        fetch_next=fetch_next,
+    )
+
+
 def fetch_numbered_page(
     fetch_page: Callable[[int, int], Any],
     extract_items: Callable[[Any], list[T]],
@@ -466,27 +547,16 @@ def fetch_numbered_page(
 ) -> Page[T, Any]:
     """Fetch one page of a page-number-paginated endpoint."""
     data = fetch_page(page, page_size)
-    items, total_pages, following = _numbered_step(
-        data, extract_items, get_total_pages, page, page_size
-    )
-    fetch_next = None
-    if following is not None:
-        fetch_next = partial(
-            fetch_numbered_page,
-            fetch_page,
-            extract_items,
-            get_total_pages,
-            get_total=get_total,
-            page=following,
-            page_size=page_size,
-        )
-    return Page(
-        items,
+    return _build_numbered_page(
+        Page,
+        fetch_numbered_page,
         data,
-        total=_maybe(get_total, data),
-        total_pages=total_pages,
-        next_page=following,
-        fetch_next=fetch_next,
+        fetch_page,
+        extract_items,
+        get_total_pages,
+        get_total=get_total,
+        page=page,
+        page_size=page_size,
     )
 
 
@@ -501,27 +571,16 @@ async def fetch_numbered_page_async(
 ) -> AsyncPage[T, Any]:
     """Async version of :func:`fetch_numbered_page`."""
     data = await fetch_page(page, page_size)
-    items, total_pages, following = _numbered_step(
-        data, extract_items, get_total_pages, page, page_size
-    )
-    fetch_next = None
-    if following is not None:
-        fetch_next = partial(
-            fetch_numbered_page_async,
-            fetch_page,
-            extract_items,
-            get_total_pages,
-            get_total=get_total,
-            page=following,
-            page_size=page_size,
-        )
-    return AsyncPage(
-        items,
+    return _build_numbered_page(
+        AsyncPage,
+        fetch_numbered_page_async,
         data,
-        total=_maybe(get_total, data),
-        total_pages=total_pages,
-        next_page=following,
-        fetch_next=fetch_next,
+        fetch_page,
+        extract_items,
+        get_total_pages,
+        get_total=get_total,
+        page=page,
+        page_size=page_size,
     )
 
 

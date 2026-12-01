@@ -19,8 +19,6 @@ an optional extra (``pip install otterapi[parquet]``) that imports
 import ast
 import copy
 import dataclasses
-from dataclasses import dataclass
-from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -36,27 +34,18 @@ from otterapi.codegen.ast_utils import (
     _name,
     _subscript,
     _union_expr,
+    merge_imports,
 )
 
 if TYPE_CHECKING:
     from otterapi.codegen.pagination import PaginationMethodConfig
-    from otterapi.codegen.types import Endpoint, Parameter, RequestBodyInfo, Type
-    from otterapi.config import ExportConfig, ExportFormat
+    from otterapi.codegen.types import Parameter, RequestBodyInfo
 
 __all__ = [
-    'ExportMethodConfig',
     'generate_export_module',
-    'get_export_config_for_endpoint',
-    'get_export_config_from_parts',
-    'endpoint_is_exportable',
     'build_standalone_export_fn',
     'build_standalone_paginated_export_fn',
 ]
-
-
-# =============================================================================
-# Runtime module content (written verbatim as ``_export.py``)
-# =============================================================================
 
 
 # =============================================================================
@@ -65,112 +54,10 @@ __all__ = [
 
 
 def generate_export_module(output_dir: Path | UPath) -> Path | UPath:
-    """Generate the ``_export.py`` utility module in the output directory."""
-    output_dir = UPath(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    file_path = output_dir / '_export.py'
-    file_path.write_text(
-        files('otterapi.codegen.runtime').joinpath('_export.py').read_text('utf-8')
-    )
-    return file_path
+    """Write ``_export.py`` into *output_dir* and return the written path."""
+    from otterapi.codegen._features import ExportFeature
 
-
-# =============================================================================
-# Configuration resolution
-# =============================================================================
-
-
-@dataclass
-class ExportMethodConfig:
-    """Resolved per-endpoint export configuration.
-
-    Attributes:
-        enabled: Whether export helpers should be generated.
-        formats: Formats the helpers should support.
-        path: JSON path for extracting list data from the response.
-        batch_size: Streaming batch size.
-    """
-
-    enabled: bool = False
-    formats: 'list[ExportFormat]' = None  # type: ignore[assignment]
-    path: str | None = None
-    batch_size: int = 1000
-
-    def __post_init__(self) -> None:
-        if self.formats is None:
-            self.formats = []
-
-
-def _returns_list(
-    response_type: 'Type | None',
-    unwrap_type_ast: 'ast.expr | None' = None,
-) -> bool:
-    # Local import avoids a circular dependency at module load.
-    from otterapi.codegen.dataframes import (
-        annotation_ast_returns_list,
-        response_type_returns_list,
-    )
-
-    # When response unwrapping is active, list detection must inspect the
-    # unwrapped type (e.g. ``list[Thing]``) rather than the envelope type.
-    if unwrap_type_ast is not None:
-        return annotation_ast_returns_list(unwrap_type_ast)
-
-    return response_type_returns_list(response_type)
-
-
-def get_export_config_for_endpoint(
-    endpoint: 'Endpoint',
-    export_config: 'ExportConfig',
-    unwrap_type_ast: 'ast.expr | None' = None,
-) -> ExportMethodConfig:
-    """Resolve export configuration for a fully-constructed endpoint."""
-    if not export_config.enabled:
-        return ExportMethodConfig()
-
-    returns_list = _returns_list(endpoint.response_type, unwrap_type_ast)
-    should_generate, formats, path = export_config.should_generate_for_endpoint(
-        endpoint_name=endpoint.config_name,
-        returns_list=returns_list,
-    )
-    return ExportMethodConfig(
-        enabled=should_generate,
-        formats=formats,
-        path=path,
-        batch_size=export_config.batch_size,
-    )
-
-
-def get_export_config_from_parts(
-    endpoint_name: str,
-    response_type: 'Type | None',
-    export_config: 'ExportConfig',
-) -> ExportMethodConfig:
-    """Resolve export configuration from individual endpoint parts."""
-    if not export_config.enabled:
-        return ExportMethodConfig()
-
-    returns_list = _returns_list(response_type)
-    should_generate, formats, path = export_config.should_generate_for_endpoint(
-        endpoint_name=endpoint_name,
-        returns_list=returns_list,
-    )
-    return ExportMethodConfig(
-        enabled=should_generate,
-        formats=formats,
-        path=path,
-        batch_size=export_config.batch_size,
-    )
-
-
-def endpoint_is_exportable(
-    endpoint_name: str,
-    response_type: 'Type | None',
-    export_config: 'ExportConfig',
-) -> bool:
-    """Return whether export helpers would be generated for this endpoint."""
-    resolved = get_export_config_from_parts(endpoint_name, response_type, export_config)
-    return resolved.enabled
+    return ExportFeature().write(output_dir)
 
 
 # =============================================================================
@@ -489,10 +376,8 @@ def _build_export_function(
         'typing': {'Any', 'Literal'},
         '._export': {'export_async' if (is_async and is_paginated) else 'export'},
     }
-    for module, names in (signature.imports or {}).items():
-        imports.setdefault(module, set()).update(names)
-    for module, names in (item_type_imports or {}).items():
-        imports.setdefault(module, set()).update(names)
+    merge_imports(imports, signature.imports)
+    merge_imports(imports, item_type_imports)
 
     return func_ast, imports
 

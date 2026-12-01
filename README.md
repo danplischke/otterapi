@@ -106,6 +106,19 @@ output = "./client"
 }
 ```
 
+A TOML file passed with `-c` (e.g. one written by `otter init otter.toml`) uses
+the same `[tool.otterapi]` layout as `pyproject.toml`; `otter.toml` itself is not
+picked up automatically.
+
+Unknown keys are rejected rather than ignored, so a typo fails loudly:
+
+```text
+Invalid OtterAPI configuration in otter.yml (1 error):
+  - documents.0.modle_file: Extra inputs are not permitted [type=extra_forbidden]
+```
+
+`lenient` relaxes validation of the OpenAPI document, not of this file.
+
 ### Top-Level Options
 
 These sit at the root of your config file, outside of `documents:`.
@@ -176,6 +189,12 @@ documents:
     output: ./client
     function_naming: path   # get_v1_feed_trial_changes, get_v1_feed_hcp_profile_changes, ...
 ```
+
+An `operationId` that starts with a digit gets an `n` prefix (`2fa` → `n2fa`,
+like resource attributes), and one with nothing usable left after converting
+to an ASCII identifier (`認証`) falls back to the method-and-path name. A
+security scheme name with nothing ASCII in it becomes a `credential` constructor
+argument.
 
 #### Renaming Functions
 
@@ -291,7 +310,17 @@ documents:
     base_url: ${BASE_URL:-https://api.example.com}
 ```
 
-You can also configure a single document entirely via environment variables (no config file needed):
+The top-level options can be overridden with `OTTER_<OPTION>` variables —
+`OTTER_GENERATE_ENDPOINTS`, `OTTER_FORMAT_OUTPUT`, `OTTER_VALIDATE_OUTPUT`,
+`OTTER_CREATE_PY_TYPED` and `OTTER_LENIENT` (`true`/`false`, `1`/`0`,
+`yes`/`no`). They take precedence over the values in a loaded config file,
+including `[tool.otterapi]`, and fill in options not passed explicitly to
+`CodegenConfig(...)`; per-document options are not overridden this way.
+Errors caused by such a variable name it, e.g.
+`lenient (from OTTER_LENIENT): Input should be a valid boolean`.
+
+You can also configure a single document entirely via environment variables
+(used only when no config file is found):
 
 | Variable | Description |
 |----------|-------------|
@@ -329,6 +358,10 @@ type-discriminated security-scheme objects (`apiKey`, `http`, `oauth2`,
 `openIdConnect`), which still reject unknown keys so their variant stays
 unambiguous.
 
+In OpenAPI 3.0 documents, keys next to a `$ref` (`description`, `nullable`,
+`x-*`, ...) are ignored in both modes, as the 3.0 specification requires: the
+reference always resolves to its component.
+
 ---
 
 ## 📦 Module Splitting
@@ -358,6 +391,11 @@ module_split:
 ```
 
 Endpoints tagged `["Users"]` go to `users.py`, `["Orders"]` to `orders.py`, etc.
+Tag and path names become snake_case module names (`UserProfiles` →
+`user_profiles.py`, `admin.users` → `admin_users.py`). A name that would
+overwrite one of the package's own files gets a trailing underscore (a `Models`
+tag → `models_.py`, `Client` → `client_.py`); a `module_map` key or
+`fallback_module` with such a name is rejected.
 
 #### `path` — Split by URL Path
 
@@ -1162,6 +1200,21 @@ user = create_user(body=new_user)
 print(user.id, user.email)
 ```
 
+### Parameters
+
+Path, query, header and cookie parameters become function arguments and are
+serialized according to their OpenAPI `style` / `explode`:
+
+- **Path** values are percent-encoded so they stay inside their segment; `.` and
+  `..` are rejected because they would retarget the request.
+- **Cookie** parameters are sent in the `Cookie` header, after any cookies from
+  the HTTP client's cookie jar or an explicit `Cookie` header. Bytes outside the
+  RFC 6265 cookie-value set (space, `"`, `,`, `;`, `\`, non-ASCII) are
+  percent-encoded — array and object items stay separated by literal commas —
+  and control characters raise `ValueError`.
+- **`content`-based** parameters are typed from their media-type schema, and
+  JSON media types (`application/json`, `*+json`) are sent as JSON text.
+
 ---
 
 ### Raw Responses
@@ -1243,8 +1296,13 @@ failing generation.
 ### Credentials from the environment
 
 Omit a credential and the client reads it from `<env_prefix>_<SCHEME_NAME>`,
-upper-cased — so the `api_key` scheme above falls back to `OTTER_API_KEY`.
-Set `env_prefix` per document when one project generates several clients:
+upper-cased. `env_prefix` defaults to the generated package name, upper-cased —
+so with `output: ./petstore_client` the `api_key` scheme above falls back to
+`PETSTORE_CLIENT_API_KEY`, and clients generated side by side never share a
+variable. (If the output path has no final component, such as `.`, the client
+class name is used instead, and a name starting with a digit gets a leading
+`_`: `output: ./3scale` gives `_3SCALE_*`.) Set `env_prefix` to choose the
+prefix yourself:
 
 ```yaml
 documents:
@@ -1278,7 +1336,7 @@ values, so it has no environment fallback at all.
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `enabled` | bool | `true` | Generate credential parameters from `securitySchemes` |
-| `env_prefix` | string | `OTTER` | Prefix for the environment variables consulted when an argument is omitted. Empty string drops the prefix |
+| `env_prefix` | string | package name, upper-cased | Prefix for the environment variables consulted when an argument is omitted. Empty string drops the prefix |
 | `env_vars` | map | `{}` | Exact environment variable per scheme, keyed by scheme name. Overrides `env_prefix` for the schemes it names |
 
 ### Customizing
@@ -1287,12 +1345,18 @@ values, so it has no environment fallback at all.
 override or refresh whatever it set — useful for rotating an OAuth token:
 
 ```python
+from ._serialization import set_header
+
+
 class MyClient(Client):
     def _before_request(self, request):
         if self._token_expired():
-            request['headers']['Authorization'] = f'Bearer {self._refresh()}'
+            set_header(request['headers'], 'Authorization', f'Bearer {self._refresh()}')
         return request
 ```
+
+`set_header` replaces the header whatever its case, so a default
+`authorization` header is not sent alongside the new `Authorization`.
 
 Set `auth.enabled: false` to opt out entirely and wire authentication by hand
 in the user-owned `client.py`.
@@ -1438,7 +1502,8 @@ inherits the document setting.
 ## 🔧 CLI Reference
 
 ```bash
-# Generate from default config (otter.yml, otter.yaml, or pyproject.toml)
+# Generate from default config (otter.yaml, otter.yml, otter.json, or
+# [tool.otterapi] in pyproject.toml)
 otter generate
 
 # Generate from specific config file
@@ -1456,11 +1521,15 @@ otter generate -s ./api.yaml -o ./client -b https://api.example.com
 # Tolerate malformed specs (drop unknown/invalid fields with a warning)
 otter generate --lenient
 
-# Initialize a new config file
+# Initialize a config file (otter.yml; .yaml/.json/.toml also supported)
 otter init
+otter init otter.toml   # then: otter generate -c otter.toml
 
-# Validate configuration
-otter validate
+# Validate an OpenAPI spec without generating code
+otter validate ./api.yaml
+
+# Print the installed version
+otter --version
 ```
 
 Generation is all-or-nothing: if a run fails partway through, the output
@@ -1485,6 +1554,14 @@ config = DocumentConfig(
 )
 Codegen(config).generate()
 ```
+
+Generation failures raise subclasses of `otterapi.OtterAPIError`:
+`ConfigurationError` (with `ConfigValidationError` for invalid config files;
+a config file that is not valid YAML, JSON or TOML raises `ConfigurationError`
+with the parser's error as `__cause__`),
+`SchemaError` for the OpenAPI document (`SchemaLoadError`,
+`SchemaValidationError` and `SchemaReferenceError` narrow it down),
+`UnsupportedFeatureError`, and `OutputError`.
 
 ---
 

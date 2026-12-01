@@ -5,28 +5,27 @@ of Python client code from OpenAPI specifications.
 """
 
 import ast
-import fnmatch
 import logging
 import os
+from collections.abc import Callable
 from importlib.resources import files
-from typing import Any, Literal, cast
-from urllib.parse import urljoin, urlparse
+from pathlib import PurePosixPath
+from typing import Any
+from urllib.parse import urljoin
 
 from upath import UPath
 
 from otterapi.codegen._features import all_features, write_enabled_features
 from otterapi.codegen.ast_utils import (
-    HTTP_MODULE,
     ImportCollector,
     _all,
     _assign,
     _class_def,
     _name,
-    _union_expr,
+    merge_imports,
 )
 from otterapi.codegen.auth import AuthScheme, collect_auth_schemes
 from otterapi.codegen.client import (
-    _exported_error_names,
     build_logging_setup,
     generate_api_error_hierarchy,
     generate_base_client_class,
@@ -47,36 +46,29 @@ from otterapi.codegen.emit import (
 )
 from otterapi.codegen.schema import SchemaLoader
 from otterapi.codegen.types import (
-    BodyField,
     Endpoint,
     Parameter,
-    RequestBodyInfo,
     ResponseInfo,
     Type,
     TypeGenerator,
 )
 from otterapi.codegen.utils import (
+    EXPORTED_ERROR_NAMES,
+    ModuleWriter,
     OpenAPIProcessor,
+    is_url,
     sanitize_identifier,
-    sanitize_parameter_field_name,
     to_attribute_name,
-    write_mod,
+    to_env_var_name,
 )
 from otterapi.config import DocumentConfig
-from otterapi.exceptions import ConfigurationError
-from otterapi.openapi.constants import (
-    MediaType,
-    base_media_type,
-    is_json_media_type,
+from otterapi.exceptions import (
+    ConfigurationError,
+    OutputError,
+    SchemaValidationError,
+    UnsupportedFeatureError,
 )
-from otterapi.openapi.v3_2.v3_2 import (
-    OpenAPI as OpenAPIv3_2,
-    Operation,
-    Parameter as OpenAPIParameter,
-    Reference,
-    RequestBody as OpenAPIRequestBody,
-    Response as OpenAPIResponse,
-)
+from otterapi.openapi import OpenAPI, Operation
 
 logger = logging.getLogger(__name__)
 
@@ -87,82 +79,6 @@ def _load_models_mixin_source() -> str:
         .joinpath('_models_mixin.py')
         .read_text('utf-8')
     )
-
-
-#: Default ``style`` per parameter location, per the OpenAPI specification.
-_DEFAULT_PARAM_STYLE = {
-    'query': 'form',
-    'cookie': 'form',
-    'path': 'simple',
-    'header': 'simple',
-}
-
-
-def _resolve_param_serialization(param: OpenAPIParameter) -> tuple[str, bool]:
-    """Resolve a parameter's ``(style, explode)`` against the spec defaults.
-
-    ``explode`` defaults to ``True`` for ``form`` and ``False`` for every other
-    style, so it cannot be defaulted without first knowing the style.
-    """
-    style = getattr(param, 'style', None) or _DEFAULT_PARAM_STYLE.get(param.in_, 'form')
-    explode = getattr(param, 'explode', None)
-    if explode is None:
-        explode = style == 'form'
-    return style, bool(explode)
-
-
-def _field_from_annassign(node: ast.AnnAssign) -> BodyField | None:
-    """Read one model field off its ``AnnAssign``, or None if unreadable.
-
-    A field is optional exactly when its ``Field(...)`` call carries a
-    ``default`` -- which is how ``_create_pydantic_field`` writes it -- and its
-    input key is the ``alias`` when one was needed to reach a name that is not
-    a Python identifier.
-    """
-    if not isinstance(node.target, ast.Name) or node.annotation is None:
-        return None
-
-    name = node.target.id
-    wire_name = name
-    required = node.value is None
-
-    if isinstance(node.value, ast.Call):
-        keywords = {kw.arg: kw.value for kw in node.value.keywords if kw.arg}
-        required = 'default' not in keywords
-        alias = keywords.get('alias')
-        if isinstance(alias, ast.Constant) and isinstance(alias.value, str):
-            wire_name = alias.value
-
-    return BodyField(
-        name=name,
-        wire_name=wire_name,
-        annotation_ast=node.annotation,
-        required=required,
-    )
-
-
-def _disambiguate_flattened_fields(
-    parameters: list[Parameter], fields: list[BodyField]
-) -> None:
-    """Rename flattened body fields that collide with a real parameter.
-
-    A body field named ``status`` and a query parameter named ``status`` would
-    otherwise emit a function with a duplicate argument.  The parameter keeps
-    its name -- it is the one tied to a URL -- and the body field gains a
-    ``_body`` suffix.  ``wire_name`` is untouched, so the payload is unchanged.
-    """
-    taken = {p.name_sanitized for p in parameters}
-    for field in fields:
-        if field.name not in taken:
-            taken.add(field.name)
-            continue
-        candidate = f'{field.name}_body'
-        suffix = 2
-        while candidate in taken:
-            candidate = f'{field.name}_body_{suffix}'
-            suffix += 1
-        field.name = candidate
-        taken.add(candidate)
 
 
 def _snapshot_directory(directory: UPath) -> dict[str, bytes]:
@@ -185,44 +101,73 @@ def _restore_directory(
     """Put *directory* back the way it was before generation started.
 
     Best-effort: a failure here must not mask the generation error that
-    triggered the rollback, so cleanup problems are logged rather than raised.
+    triggered the rollback, and one stubborn file must not stop the rest from
+    being restored, so each file is handled on its own and every failure is
+    collected into a single warning.
     """
-    try:
-        if not existed:
-            if directory.exists():
-                _remove_tree(directory)
-            return
+    failures: list[str] = []
 
+    def attempt(action: Callable[[], object], path: UPath) -> None:
+        try:
+            action()
+        except OSError as exc:
+            failures.append(f'{path}: {exc}')
+
+    if not existed:
+        if directory.exists():
+            _remove_tree(directory, failures)
+    else:
+        # Restore first, so a failure while cleaning up leaves the user's
+        # files in place rather than deleted.
+        for relative, content in (snapshot or {}).items():
+            target = directory / relative
+
+            def restore(target: UPath = target, content: bytes = content) -> None:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+
+            attempt(restore, target)
+
+        kept = set(snapshot or {})
+        kept_dirs = {
+            str(parent)
+            for relative in kept
+            for parent in PurePosixPath(relative).parents
+        }
         for path in list(directory.rglob('*')):
-            if path.is_file():
-                path.unlink()
+            relative = path.relative_to(directory).as_posix()
+            if path.is_file() and relative not in kept:
+                attempt(path.unlink, path)
         for path in sorted(
             (p for p in directory.rglob('*') if p.is_dir()),
             key=lambda p: len(p.parts),
             reverse=True,
         ):
-            path.rmdir()
+            if path.relative_to(directory).as_posix() not in kept_dirs:
+                attempt(path.rmdir, path)
 
-        for relative, content in (snapshot or {}).items():
-            target = directory / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content)
-    except OSError as exc:  # pragma: no cover - depends on filesystem state
+    if failures:
         logger.warning(
             'Could not fully roll back %s after a failed generation: %s',
             directory,
-            exc,
+            '; '.join(failures),
         )
 
 
-def _remove_tree(directory: UPath) -> None:
-    """Delete *directory* and everything under it."""
+def _remove_tree(directory: UPath, failures: list[str]) -> None:
+    """Delete *directory* and everything under it, noting what could not go."""
     for path in sorted(directory.rglob('*'), key=lambda p: len(p.parts), reverse=True):
-        if path.is_file():
-            path.unlink()
-        else:
-            path.rmdir()
-    directory.rmdir()
+        try:
+            if path.is_file():
+                path.unlink()
+            else:
+                path.rmdir()
+        except OSError as exc:
+            failures.append(f'{path}: {exc}')
+    try:
+        directory.rmdir()
+    except OSError as exc:
+        failures.append(f'{directory}: {exc}')
 
 
 def _topo_sort_by_base_classes(
@@ -246,6 +191,9 @@ def _topo_sort_by_base_classes(
 
     def base_deps(t: object) -> set[str]:
         impl = t.implementation_ast  # type: ignore[attr-defined]
+        if isinstance(impl, ast.Assign) and isinstance(impl.value, ast.Name):
+            # ``Alias = Model`` needs ``Model`` defined first, like a base.
+            return {impl.value.id} & name_to_type.keys()
         if not isinstance(impl, ast.ClassDef):
             return set()
         return {
@@ -340,11 +288,10 @@ class Codegen(OpenAPIProcessor):
         """
         super().__init__(None)
         self.config = config
-        self.openapi: OpenAPIv3_2 | None = None
+        self.openapi: OpenAPI | None = None
         self.typegen: TypeGenerator | None = None
-        #: Sinks of the endpoint module(s) written by the last ``generate()``;
-        #: the class-style layout writer wraps their function defs.
-        self._endpoint_sinks: list[EmitSink] = []
+        self._cached_adapter: Any = None
+        self._cached_extractor: Any = None
         self._schema_loader = schema_loader or SchemaLoader(lenient=lenient)
         self.format_output = format_output
         self.validate_output = validate_output
@@ -352,11 +299,21 @@ class Codegen(OpenAPIProcessor):
         self.create_py_typed = create_py_typed
 
     @property
+    def _writer(self) -> ModuleWriter:
+        """Module writer bound to the current format, validation, and HTTP options."""
+        return ModuleWriter(
+            format_code=self.format_output,
+            validate_code=self.validate_output,
+            http_module=self.config.http_library,
+        )
+
+    @property
     def _adapter(self):
         """Facade over ``self.openapi`` that hides the parser's attribute shape.
 
-        Constructed lazily on first use so subclasses / tests that swap in
-        a different ``openapi`` after construction still work.
+        Cached per ``self.openapi`` instance so repeated accesses reuse the
+        adapter while subclasses / tests that swap ``openapi`` still get a
+        fresh one.
         """
         from otterapi.codegen._openapi_adapter import OpenAPIAdapter
 
@@ -364,7 +321,12 @@ class Codegen(OpenAPIProcessor):
             raise RuntimeError(
                 'Codegen.openapi is not loaded yet; call _load_schema() first.'
             )
-        return OpenAPIAdapter(self.openapi)
+        if (
+            self._cached_adapter is None
+            or self._cached_adapter.document is not self.openapi
+        ):
+            self._cached_adapter = OpenAPIAdapter(self.openapi)
+        return self._cached_adapter
 
     def _load_schema(self) -> None:
         """Load and parse the OpenAPI schema from the configured source.
@@ -384,313 +346,55 @@ class Codegen(OpenAPIProcessor):
             self.openapi, pydantic_version=self.config.pydantic_version
         )
 
+    def _operation_extractor(self):
+        """Return an OperationExtractor bound to the loaded document and typegen.
+
+        Built once and reused, like ``_adapter``: it is only rebuilt when the
+        document, type generator or config it was bound to has been replaced
+        (a reload, or a test swapping one in).
+        """
+        from otterapi.codegen._operations import OperationExtractor
+
+        if self.typegen is None:
+            raise RuntimeError(
+                'TypeGenerator is not initialized; call _load_schema() first.'
+            )
+        adapter = self._adapter
+        cached = self._cached_extractor
+        if (
+            cached is None
+            or cached.adapter is not adapter
+            or cached.typegen is not self.typegen
+            or cached.config is not self.config
+        ):
+            cached = OperationExtractor(
+                config=self.config,
+                adapter=adapter,
+                resolver=self._schema_resolver(),
+                typegen=self.typegen,
+            )
+            self._cached_extractor = cached
+        return cached
+
     def _extract_response_info(self, operation: Operation) -> dict[int, ResponseInfo]:
-        """Extract response information including content type from an operation.
-
-        This method extracts response schemas and content types for each status code.
-        When multiple content types are available for a response, it prefers JSON
-        content types for better type safety.
-
-        For non-JSON content types (XML, binary, text, etc.), no response type is
-        generated and the endpoint will return the raw httpx2.Response object.
-
-        Args:
-            operation: The OpenAPI operation to extract responses from.
-
-        Returns:
-            Dictionary mapping status codes to ResponseInfo objects.
-        """
-        responses: dict[int, ResponseInfo] = {}
-
-        if not operation.responses:
-            return responses
-
-        for status_code_str, response_or_ref in operation.responses.root.items():
-            try:
-                status_code = int(status_code_str)
-            except ValueError:
-                logger.debug(f'Skipping non-numeric status code: {status_code_str}')
-                continue
-
-            # Resolve reference if needed
-            response = self._resolve_response_reference(response_or_ref)
-            if response is None or not response.content:
-                continue
-
-            selected_content_type, selected_media_type = self._select_content_type(
-                response.content
-            )
-
-            # Only generate typed response for JSON content types
-            # For other content types (XML, binary, etc.), return raw httpx2.Response
-            response_type = None
-
-            if (
-                is_json_media_type(selected_content_type)
-                and selected_media_type.schema_
-            ):
-                assert self.typegen is not None
-                response_type = self.typegen.schema_to_type(
-                    selected_media_type.schema_,
-                    base_name=f'{sanitize_identifier(operation.operationId or "")}Response',
-                )
-
-            responses[status_code] = ResponseInfo(
-                status_code=status_code,
-                content_type=selected_content_type,
-                type=response_type,
-            )
-
-        return responses
-
-    def _select_content_type(self, content: dict) -> tuple[str, Any]:
-        """Select the best content type from available options.
-
-        Prefers JSON content types for better type safety.
-
-        Args:
-            content: Dictionary mapping content types to media type objects.
-
-        Returns:
-            Tuple of (selected_content_type, selected_media_type).
-        """
-        for content_type, media_type in content.items():
-            if is_json_media_type(content_type):
-                return content_type, media_type
-
-        return next(iter(content.items()))
-
-    def _create_response_union(self, types: list[Type]) -> Type:
-        """Create a union type from multiple response types.
-
-        Args:
-            types: List of response types to combine into a union.
-
-        Returns:
-            A union Type combining all the input types.
-        """
-        union_type = Type(
-            None,
-            None,
-            annotation_ast=_union_expr(
-                [t.annotation_ast for t in types if t.annotation_ast is not None]
-            ),
-            implementation_ast=None,
-            type='primitive',
-        )
-        union_type.copy_imports_from_sub_types(types)
-        return union_type
-
-    def _collect_non_json_types(self, response_list: list[ResponseInfo]) -> list[Type]:
-        """Collect non-JSON response types.
-
-        For all non-JSON content types (binary, text, XML, etc.), we return
-        the raw httpx2.Response object. This gives users full control over
-        how to handle the response (.content, .text, .json(), etc.).
-        """
-        # Check if there are any non-JSON responses
-        has_non_json = any(not r.is_json for r in response_list)
-
-        if has_non_json:
-            response_type = Type(
-                reference=None,
-                name=None,
-                type='primitive',
-                annotation_ast=_name('Response'),
-            )
-            response_type.add_annotation_import(HTTP_MODULE, 'Response')
-            return [response_type]
-
-        return []
-
-    @staticmethod
-    def _dedupe_types(types: list[Type]) -> list[Type]:
-        """Drop duplicate types (by rendered annotation), preserving order.
-
-        An operation often maps several status codes (e.g. ``200`` and
-        ``default``, or ``200`` and ``201``) to the same response model. Without
-        deduplication the response union collapses to ``X | X``.
-        """
-        seen: set[str] = set()
-        unique: list[Type] = []
-        for t in types:
-            key = (
-                ast.dump(t.annotation_ast) if t.annotation_ast is not None else repr(t)
-            )
-            if key not in seen:
-                seen.add(key)
-                unique.append(t)
-        return unique
+        return self._operation_extractor()._extract_response_info(operation)
 
     def _get_response_models(
         self, operation: Operation
     ) -> tuple[list[ResponseInfo], Type | None]:
-        """Get response models and info from an operation.
-
-        Args:
-            operation: The OpenAPI operation to extract response models from.
-
-        Only non-error responses shape the return type. The client raises on
-        ``response.is_error`` before parsing, so a 4xx/5xx schema is never
-        parsed -- and folding it in actively breaks the success path: pydantic's
-        smart union prefers the arm needing the least coercion, so an error
-        response typed ``{'type': 'object'}`` contributes a ``dict[str, Any]``
-        arm that wins over the success model for every JSON object.
-
-        Returns:
-            A tuple of (response_infos, response_type) where:
-            - response_infos: List of ResponseInfo objects for all status codes
-            - response_type: The unified response type (single or union), or None
-        """
-        responses = self._extract_response_info(operation)
-
-        if not responses:
-            return [], None
-
-        response_list = list(responses.values())
-        parsed_list = [r for r in response_list if not r.is_error]
-
-        json_types = [r.type for r in parsed_list if r.is_json and r.type]
-        non_json_types = self._collect_non_json_types(parsed_list)
-
-        all_types = self._dedupe_types(json_types + non_json_types)
-
-        if len(all_types) == 0:
-            return response_list, None
-        elif len(all_types) == 1:
-            return response_list, all_types[0]
-        else:
-            return response_list, self._create_response_union(all_types)
+        return self._operation_extractor()._get_response_models(operation)
 
     def _extract_operation_parameters(
-        self, operation: Operation, path_item_parameters: list | None = None
+        self,
+        operation: Operation,
+        path_item_parameters: list | None = None,
     ) -> list[Parameter]:
-        """Extract path, query, header, and cookie parameters from an operation.
+        return self._operation_extractor()._extract_operation_parameters(
+            operation, path_item_parameters
+        )
 
-        Merges path-level parameters with operation-level parameters.
-        Operation parameters override path-level parameters with the same name and location.
-        Handles $ref references to #/components/parameters/.
-
-        Args:
-            operation: The OpenAPI operation to extract parameters from.
-            path_item_parameters: Optional path-level parameters to inherit.
-
-        Returns:
-            List of Parameter objects for path/query/header/cookie parameters.
-        """
-        # Merge path-level and operation-level parameters
-        # Operation parameters override path-level parameters with same name+location
-        all_params = []
-        param_keys_seen = set()  # Track (name, location) to handle overrides
-
-        # First, add operation-level parameters (they take precedence)
-        for param_or_ref in operation.parameters or []:
-            param = self._resolve_parameter_reference(param_or_ref)
-            if param is None:
-                continue
-
-            built = self._build_parameter(param)
-            if built is not None:
-                all_params.append(built)
-            param_keys_seen.add((param.name, param.in_))
-
-        # Then, add path-level parameters that weren't overridden
-        for param_or_ref in path_item_parameters or []:
-            param = self._resolve_parameter_reference(param_or_ref)
-            if param is None:
-                continue
-
-            if (param.name, param.in_) not in param_keys_seen:
-                built = self._build_parameter(param)
-                if built is not None:
-                    all_params.append(built)
-
-        # Distinct OpenAPI parameters can map to the same Python identifier
-        # (e.g. a query and header of the same name, or "user id" and
-        # "user-id" which both sanitize to "user_id"), which would emit a
-        # function with a duplicate argument. Disambiguate the generated
-        # identifier while preserving the wire name (param.name).
-        used_names: set[str] = set()
-        for built_param in all_params:
-            candidate = built_param.name_sanitized
-            if candidate in used_names:
-                suffix = 2
-                while f'{candidate}_{suffix}' in used_names:
-                    suffix += 1
-                candidate = f'{candidate}_{suffix}'
-                built_param.name_sanitized = candidate
-            used_names.add(candidate)
-
-        return all_params
-
-    def _flatten_body_fields(self, info: RequestBodyInfo) -> list[BodyField] | None:
-        """Return the body model's fields for flattening, or None if it cannot be.
-
-        Only a JSON body backed by a generated model can be spread: there is
-        nothing to spread a bare array, a primitive, or a multipart upload
-        into.  Anything unflattenable keeps the single ``body=`` parameter and
-        says so once in the log, rather than silently looking like it worked.
-        """
-        body_type = info.type
-        if not info.is_json or body_type is None or body_type.type != 'model':
-            logger.warning(
-                'Cannot flatten the %s request body: flattening needs a JSON '
-                'object model. Keeping the single body parameter.',
-                info.content_type,
-            )
-            return None
-
-        assert self.typegen is not None
-        fields = self._collect_model_fields(body_type.name, set())
-        if not fields:
-            logger.warning(
-                'Request body model %r has no fields to flatten; keeping the '
-                'single body parameter.',
-                body_type.name,
-            )
-            return None
-        return fields
-
-    def _collect_model_fields(
-        self, model_name: str | None, seen: set[str]
-    ) -> list[BodyField]:
-        """Collect a model's fields, including those it inherits.
-
-        ``allOf`` composition becomes real base classes, so a required field
-        can live on a base.  Missing those would emit a client that cannot
-        satisfy its own model, failing at validation time rather than here.
-        """
-        assert self.typegen is not None
-        if not model_name or model_name in seen:
-            return []
-        seen.add(model_name)
-
-        registered = self.typegen.types.get(model_name)
-        class_def = registered.implementation_ast if registered else None
-        if not isinstance(class_def, ast.ClassDef):
-            return []
-
-        inherited: list[BodyField] = []
-        for base in class_def.bases:
-            if isinstance(base, ast.Name):
-                inherited.extend(self._collect_model_fields(base.id, seen))
-
-        own = [
-            field
-            for field in (
-                _field_from_annassign(stmt)
-                for stmt in class_def.body
-                if isinstance(stmt, ast.AnnAssign)
-            )
-            if field is not None
-        ]
-
-        # A subclass redeclaring a field wins over the base's version.
-        by_name = {field.name: field for field in inherited}
-        for field in own:
-            by_name[field.name] = field
-        # Required first, so the generated signature can make them positional.
-        return sorted(by_name.values(), key=lambda f: not f.required)
+    def _generate_endpoints(self) -> list[Endpoint]:
+        return self._operation_extractor()._generate_endpoints()
 
     def _auth_schemes(self) -> list[AuthScheme]:
         """Security schemes to wire into the generated client.
@@ -701,472 +405,31 @@ class Codegen(OpenAPIProcessor):
         """
         if not self.config.auth.enabled or self.openapi is None:
             return []
+        env_prefix = self.config.auth.env_prefix
+        if env_prefix is None:
+            env_prefix = self._default_env_prefix()
         return collect_auth_schemes(
             self._adapter,
-            self.config.auth.env_prefix,
+            env_prefix,
             self.config.auth.env_vars,
         )
 
-    def _build_parameter(self, param: OpenAPIParameter) -> Parameter | None:
-        """Build a Parameter from a resolved OpenAPI parameter object.
+    def _default_env_prefix(self) -> str:
+        """Credential env-var prefix derived from the generated package name.
 
-        Returns None for a parameter the generated client cannot send, after
-        logging why.
+        ``./petstore_client`` gives ``PETSTORE_CLIENT``.  When the output path
+        has no usable final component (``.``), the client class name is used.
+        A leading digit gets a ``_`` (``./3scale`` gives ``_3SCALE``), as for
+        module names, since a shell variable cannot start with one.
         """
-        if param.in_ == 'querystring':
-            return self._build_querystring_parameter(param)
-
-        param_type = None
-        if param.schema_:
-            assert self.typegen is not None
-            param_type = self.typegen.schema_to_type(param.schema_)
-
-        style, explode = _resolve_param_serialization(param)
-
-        return Parameter(
-            name=param.name,
-            name_sanitized=sanitize_parameter_field_name(param.name),
-            location=cast(
-                "Literal['query', 'path', 'header', 'cookie', 'body']", param.in_
-            ),
-            required=param.required or False,
-            type=param_type,
-            description=param.description,
-            style=style,
-            explode=explode,
+        prefix = to_env_var_name(UPath(self.config.output).name) or to_env_var_name(
+            self._get_client_class_name()
         )
-
-    def _build_querystring_parameter(self, param: OpenAPIParameter) -> Parameter | None:
-        """Map an OpenAPI 3.2 ``in: querystring`` parameter onto a query parameter.
-
-        A ``querystring`` parameter describes the whole query string through
-        ``content``. Form-encoded content is exactly an exploded ``form``
-        object, which the runtime already serialises key by key, so it becomes
-        one object-valued query parameter. Other media types would need the
-        query string built from a serialised document and are skipped.
-        """
-        form_schema = next(
-            (
-                media.schema_
-                for content_type, media in (param.content or {}).items()
-                if base_media_type(content_type) == MediaType.FORM_URLENCODED
-            ),
-            None,
-        )
-        if form_schema is None:
-            logger.warning(
-                'Skipping querystring parameter %r: only '
-                'application/x-www-form-urlencoded content with a schema is '
-                'supported (got %s).',
-                param.name,
-                ', '.join(sorted(param.content or {})) or 'no content',
-            )
-            return None
-
-        assert self.typegen is not None
-        return Parameter(
-            name=param.name,
-            name_sanitized=sanitize_parameter_field_name(param.name),
-            location='query',
-            required=param.required or False,
-            type=self.typegen.schema_to_type(form_schema),
-            description=param.description,
-            style='form',
-            explode=True,
-        )
-
-    def _resolve_parameter_reference(
-        self, param_or_ref: OpenAPIParameter | Reference
-    ) -> OpenAPIParameter | None:
-        """Resolve a parameter reference to the actual Parameter object.
-
-        Args:
-            param_or_ref: Either a Parameter object or a Reference to one.
-
-        Returns:
-            The resolved Parameter object, or None if reference cannot be resolved.
-        """
-        if isinstance(param_or_ref, Reference):
-            if not param_or_ref.ref.startswith('#/components/parameters/'):
-                logger.warning(
-                    f'Unsupported parameter reference format: {param_or_ref.ref}'
-                )
-                return None
-
-            param_name = param_or_ref.ref.split('/')[-1]
-            # The adapter encapsulates "components/parameters/<name>" lookup so
-            # this call site stays agnostic of the v3.2 attribute path.
-            resolved = self._adapter.components_parameter(param_name)
-            if resolved is None:
-                logger.warning(
-                    f"Referenced parameter '{param_name}' not found in components.parameters"
-                )
-                return None
-            # Handle nested references
-            if isinstance(resolved, Reference):
-                return self._resolve_parameter_reference(resolved)
-            return resolved
-
-        return param_or_ref
-
-    def _resolve_response_reference(
-        self, response_or_ref: OpenAPIResponse | Reference
-    ) -> OpenAPIResponse | None:
-        """Resolve a response reference to the actual Response object.
-
-        Args:
-            response_or_ref: Either a Response object or a Reference to one.
-
-        Returns:
-            The resolved Response object, or None if reference cannot be resolved.
-        """
-        if isinstance(response_or_ref, Reference):
-            if not response_or_ref.ref.startswith('#/components/responses/'):
-                logger.warning(
-                    f'Unsupported response reference format: {response_or_ref.ref}'
-                )
-                return None
-
-            response_name = response_or_ref.ref.split('/')[-1]
-            resolved = self._adapter.components_response(response_name)
-            if resolved is None:
-                logger.warning(
-                    f"Referenced response '{response_name}' not found in components.responses"
-                )
-                return None
-            # Handle nested references
-            if isinstance(resolved, Reference):
-                return self._resolve_response_reference(resolved)
-            return resolved
-
-        return response_or_ref
-
-    def _resolve_request_body_reference(
-        self, body_or_ref: OpenAPIRequestBody | Reference
-    ) -> OpenAPIRequestBody | None:
-        """Resolve a request body reference to the actual RequestBody object.
-
-        Args:
-            body_or_ref: Either a RequestBody object or a Reference to one.
-
-        Returns:
-            The resolved RequestBody object, or None if reference cannot be resolved.
-        """
-        if isinstance(body_or_ref, Reference):
-            if not body_or_ref.ref.startswith('#/components/requestBodies/'):
-                logger.warning(
-                    f'Unsupported request body reference format: {body_or_ref.ref}'
-                )
-                return None
-
-            body_name = body_or_ref.ref.split('/')[-1]
-            resolved = self._adapter.components_request_body(body_name)
-            if resolved is None:
-                logger.warning(
-                    f"Referenced request body '{body_name}' not found in components.requestBodies"
-                )
-                return None
-            # Handle nested references
-            if isinstance(resolved, Reference):
-                return self._resolve_request_body_reference(resolved)
-            return resolved
-
-        return body_or_ref
-
-    def _extract_request_body(
-        self, operation: Operation, path: str = ''
-    ) -> RequestBodyInfo | None:
-        """Extract request body information from an operation.
-
-        Args:
-            operation: The OpenAPI operation to extract request body from.
-            path: The URL path, used to resolve per-path body configuration.
-
-        Returns:
-            RequestBodyInfo object with content type and schema, or None if no body exists.
-        """
-        if not operation.requestBody:
-            return None
-
-        body = self._resolve_request_body_reference(operation.requestBody)
-        if body is None or not body.content:
-            return None
-
-        selected_content_type, selected_media_type = self._select_content_type(
-            body.content
-        )
-
-        body_type = None
-        if selected_media_type.schema_:
-            assert self.typegen is not None
-            body_type = self.typegen.schema_to_type(
-                selected_media_type.schema_,
-                base_name=f'{sanitize_identifier(operation.operationId or "")}RequestBody',
-            )
-
-        resolved = self.config.request_body.for_path(path)
-        info = RequestBodyInfo(
-            content_type=selected_content_type,
-            type=body_type,
-            required=body.required or False,
-            description=body.description,
-            exclude_unset=resolved.exclude_unset,
-        )
-        if resolved.flatten:
-            info.flattened_fields = self._flatten_body_fields(info)
-        return info
-
-    def _get_param_model(
-        self,
-        operation: Operation,
-        path_item_parameters: list | None = None,
-        path: str = '',
-    ) -> tuple[list[Parameter], RequestBodyInfo | None]:
-        """Get all parameters and request body info for an operation.
-
-        Args:
-            operation: The OpenAPI operation to extract parameters from.
-            path_item_parameters: Optional path-level parameters to inherit.
-            path: The URL path, used to resolve per-path body configuration.
-
-        Returns:
-            A tuple of (parameters, request_body_info) where:
-            - parameters: List of Parameter objects (path, query, header)
-            - request_body_info: RequestBodyInfo object or None
-        """
-        params = self._extract_operation_parameters(operation, path_item_parameters)
-        body_info = self._extract_request_body(operation, path)
-        if body_info is not None and body_info.flattened_fields:
-            _disambiguate_flattened_fields(params, body_info.flattened_fields)
-
-        return params, body_info
-
-    @staticmethod
-    def _path_based_name(method: str, path: str) -> str:
-        """Derive a raw function name from an HTTP method and URL path.
-
-        Example: ``('get', '/v1/feed/trial/changes')`` ->
-        ``'get__v1_feed_trial_changes'`` (``to_snake_case`` collapses the stray
-        underscores afterwards). The method is always included so that different
-        verbs on the same path (e.g. GET vs POST ``/search/count``) stay distinct.
-        """
-        cleaned = path.replace('/', '_').replace('{', '').replace('}', '')
-        return f'{method}_{cleaned}'
-
-    def _raw_operation_name(self, method: str, path: str, operation: Operation) -> str:
-        """Return the pre-sanitized function name for an operation.
-
-        Honors the ``function_naming`` config option: ``'path'`` always derives
-        the name from the method and path (useful for specs that reuse
-        ``operationId`` across many paths, which otherwise collapse to a single
-        name with numeric suffixes); otherwise the ``operationId`` is used,
-        falling back to the path when it is absent.
-        """
-        if self.config.function_naming == 'path':
-            return self._path_based_name(method, path)
-        return operation.operationId or self._path_based_name(method, path)
-
-    def _generate_endpoint(
-        self,
-        path: str,
-        method: str,
-        operation: Operation,
-        fn_name: str,
-        path_item_parameters: list | None = None,
-    ) -> Endpoint:
-        """Generate an endpoint with sync and async functions.
-
-        Args:
-            path: The API path for the endpoint.
-            method: The HTTP method (get, post, etc.).
-            operation: The OpenAPI operation definition.
-            fn_name: The already sanitized and de-duplicated sync function name.
-            path_item_parameters: Optional list of path-level parameters to inherit.
-
-        Returns:
-            An Endpoint object containing the generated functions and imports.
-        """
-        async_fn_name = f'async_{fn_name}'
-
-        parameters, request_body_info = self._get_param_model(
-            operation, path_item_parameters, path
-        )
-        response_infos, response_model = self._get_response_models(operation)
-        docs = self._build_operation_docs(operation)
-
-        # Extract tags from operation
-        tags = list(operation.tags) if operation.tags else None
-
-        ep = Endpoint(
-            sync_fn_name=fn_name,
-            async_fn_name=async_fn_name,
-            method=method,
-            path=path,
-            description=docs,
-            tags=tags,
-            operation_id=operation.operationId,
-            parameters=parameters,
-            request_body=request_body_info,
-            response_type=response_model,
-            response_infos=response_infos,
-        )
-
-        return ep
-
-    def _build_operation_docs(self, operation: Operation) -> str | None:
-        """Build the docstring for an operation, including a deprecation notice."""
-        docs = operation.description or ''
-        if operation.deprecated:
-            deprecation_notice = '.. deprecated::\n    This endpoint is deprecated.'
-            docs = f'{docs}\n\n{deprecation_notice}' if docs else deprecation_notice
-        return docs or None
-
-    def _generate_endpoints(self) -> list[Endpoint]:
-        """Generate all endpoints, naming every operation at once (see naming.py)."""
-        from otterapi.codegen.naming import NamedOperation, assign_names
-
-        self._check_versioning_layout()
-        pending: list[tuple[str, str, Any, Any]] = []
-        # Use the adapter for path access -- hides the "RootModel vs dict"
-        # wrinkle from the rest of codegen.
-        for path, path_item in self._adapter.paths().items():
-            # Apply path filtering
-            if not self._should_include_path(path):
-                continue
-
-            # Get path-level parameters to pass to each operation
-            path_item_parameters = (
-                path_item.parameters if hasattr(path_item, 'parameters') else None
-            )
-            for method, operation in path_item.operations():
-                pending.append((path, method, operation, path_item_parameters))
-
-        names = assign_names(
-            [
-                NamedOperation(
-                    raw_name=self._raw_operation_name(method, path, operation),
-                    method=method,
-                    path=path,
-                )
-                for path, method, operation, _ in pending
-            ],
-            self.config.naming,
-            self.config.versioning,
-        )
-        endpoints: list[Endpoint] = []
-        for (path, method, operation, path_item_parameters), assigned in zip(
-            pending, names, strict=True
-        ):
-            ep = self._generate_endpoint(
-                path, method, operation, assigned.fn_name, path_item_parameters
-            )
-            ep.legacy_version = assigned.legacy_version
-            ep.config_key = assigned.config_key
-            endpoints.append(ep)
-        self._normalize_endpoint_config_keys(endpoints)
-        return endpoints
-
-    def _check_versioning_layout(self) -> None:
-        """``legacy: submodule`` needs a layout with modules to put it in."""
-        versioning = self.config.versioning
-        if versioning is None:
-            return
-        if versioning.legacy != 'submodule':
-            return
-        if not self.config.module_split.enabled:
-            raise ConfigurationError(
-                'versioning.legacy: submodule puts older versions in '
-                '<module>/v<N>.py, which needs module_split.enabled; use '
-                'legacy: suffix for a single endpoints module',
-                field='versioning.legacy',
-            )
-        if self.config.client_style != 'functions':
-            raise ConfigurationError(
-                'versioning.legacy: submodule is only supported with '
-                "client_style: functions (a client class can't hold two methods "
-                'of the same name); use legacy: suffix',
-                field='versioning.legacy',
-            )
-
-    def _normalize_endpoint_config_keys(self, endpoints: list[Endpoint]) -> None:
-        """Re-key operationId keys of per-endpoint config to function names.
-
-        Keys matching no endpoint are reported as a warning.
-        """
-        by_config_name = {ep.config_name: ep for ep in endpoints}
-        by_operation_id: dict[str, Endpoint] = {}
-        for ep in endpoints:
-            if ep.operation_id and ep.operation_id not in by_config_name:
-                by_operation_id.setdefault(ep.operation_id, ep)
-        sections: dict[str, Any] = {
-            'pagination': self.config.pagination,
-            'response_unwrap': self.config.response_unwrap,
-            'dataframe': self.config.dataframe,
-            'export': self.config.export,
-        }
-        filtered = bool(self.config.include_paths or self.config.exclude_paths)
-        for section_name, section in sections.items():
-            entries = getattr(section, 'endpoints', None)
-            if not entries:
-                continue
-            rekeyed: dict[str, Any] = {}
-            for key, value in entries.items():
-                if key in by_config_name:
-                    rekeyed[key] = value
-                elif key in by_operation_id:
-                    rekeyed.setdefault(by_operation_id[key].config_name, value)
-                else:
-                    rekeyed[key] = value
-                    if not filtered:
-                        logger.warning(
-                            '%s.endpoints.%s matches no generated endpoint; '
-                            'keys are function names (or operationIds)%s.',
-                            section_name,
-                            key,
-                            ', and older path versions are keyed <name>_v<N>'
-                            if self.config.versioning is not None
-                            else '',
-                        )
-            section.endpoints = rekeyed
-
-    def _should_include_path(self, path: str) -> bool:
-        """Check if a path should be included based on include_paths and exclude_paths.
-
-        Args:
-            path: The API path to check.
-
-        Returns:
-            True if the path should be included, False otherwise.
-        """
-        # Check include_paths first (if specified, path must match at least one)
-        if self.config.include_paths:
-            included = any(
-                fnmatch.fnmatch(path, pattern) for pattern in self.config.include_paths
-            )
-            if not included:
-                return False
-
-        # Check exclude_paths (if path matches any, exclude it)
-        if self.config.exclude_paths:
-            excluded = any(
-                fnmatch.fnmatch(path, pattern) for pattern in self.config.exclude_paths
-            )
-            if excluded:
-                return False
-
-        return True
+        return f'_{prefix}' if prefix[:1].isdigit() else prefix
 
     def _is_absolute_url(self, url: str) -> bool:
-        """Check if a URL is absolute (has scheme and netloc).
-
-        Args:
-            url: The URL to check.
-
-        Returns:
-            True if the URL is absolute, False otherwise.
-        """
-        parsed = urlparse(url)
-        return bool(parsed.scheme and parsed.netloc)
+        """Check if a URL is absolute (has scheme and netloc)."""
+        return is_url(url)
 
     def _resolve_base_url(self) -> str:
         """Resolve the base URL from config or OpenAPI spec.
@@ -1182,8 +445,9 @@ class Codegen(OpenAPIProcessor):
             The base URL to use for API requests.
 
         Raises:
-            ValueError: If no base URL can be determined or multiple servers
-                       are defined.
+            ConfigurationError: If no base URL can be determined.
+            UnsupportedFeatureError: If the document declares multiple servers
+                and no ``base_url`` is configured.
         """
         # Config base_url takes precedence
         if self.config.base_url:
@@ -1192,7 +456,7 @@ class Codegen(OpenAPIProcessor):
         # Fetch declared servers through the adapter.
         servers = self._adapter.servers()
         if not servers:
-            raise ValueError(
+            raise ConfigurationError(
                 'No base url provided. Pass an absolute base URL with -b/--base-url, '
                 'set base_url in the otterapi config, or make sure the OpenAPI '
                 'document contains a valid servers section'
@@ -1200,9 +464,9 @@ class Codegen(OpenAPIProcessor):
 
         # Only support single server
         if len(servers) > 1:
-            raise ValueError(
-                'Multiple servers are not supported. Pick one by passing '
-                '-b/--base-url or by setting base_url in the otterapi config.'
+            raise UnsupportedFeatureError(
+                'Multiple servers are not supported',
+                suggestion='Pick one by passing -b/--base-url or by setting base_url in the otterapi config.',
             )
 
         server = servers[0]
@@ -1212,7 +476,7 @@ class Codegen(OpenAPIProcessor):
                 baseurl = baseurl.replace(f'{{{name}}}', variable.default)
 
         if not baseurl:
-            raise ValueError(
+            raise ConfigurationError(
                 'No base url provided. Pass an absolute base URL with -b/--base-url, '
                 'set base_url in the otterapi config, or make sure the OpenAPI '
                 'document contains a valid servers section'
@@ -1247,21 +511,17 @@ class Codegen(OpenAPIProcessor):
 
     def _generate_endpoint_file(
         self, path: UPath, endpoints: list[Endpoint]
-    ) -> set[str]:
+    ) -> tuple[set[str], list[EmitSink]]:
         """Generate the endpoints Python file with standalone functions.
 
-        Returns the set of exported function names so callers can pass them
-        directly to ``_generate_init_file`` without recomputing.
-
-        The per-endpoint emission is delegated to the shared, layout-agnostic
-        core in :mod:`otterapi.codegen.emit`, which the split-module writer uses
-        too.
+        Returns ``(exported_names, sinks)`` so callers can pass them directly
+        to ``_generate_init_file`` and ``_generate_client_layout_file`` without
+        recomputing or relying on hidden instance state.
         """
         assert self.typegen is not None
         emit_config = EmitConfig.from_document(self.config)
         resolver = TypeResolver(self.typegen.types)
         sink = build_endpoint_sink(endpoints, emit_config, resolver)
-        self._endpoint_sinks = [sink]
         body, names = build_endpoints_module_body(
             endpoints,
             emit_config,
@@ -1270,20 +530,15 @@ class Codegen(OpenAPIProcessor):
             reexport_model_exclude_patterns=self.config.reexport_model_exclude_patterns,
             sink=sink,
         )
-        write_mod(
-            body,
-            path,
-            format_code=self.format_output,
-            validate_code=self.validate_output,
-            http_module=self.config.http_library,
-        )
-        return set(names)
+        self._writer.write(body, path)
+        return set(names), [sink]
 
     def _generate_client_layout_file(
         self,
         directory: UPath,
         endpoints: list[Endpoint],
         *,
+        sinks: list[EmitSink] | None = None,
         module_of: dict[str, str] | None = None,
     ) -> None:
         """Emit ``_clients.py`` with ``Client`` / ``AsyncClient`` classes.
@@ -1299,21 +554,23 @@ class Codegen(OpenAPIProcessor):
         """
         assert self.typegen is not None
         resolver = TypeResolver(self.typegen.types)
-        # The endpoint module(s) were just written; wrap the function defs
-        # their sinks already hold rather than running every feature builder
-        # over every endpoint a second time.
-        sinks = self._endpoint_sinks or [
+        # Wrap the function defs the endpoint sinks already hold rather than
+        # running every feature builder over every endpoint a second time.
+        active_sinks = sinks or [
             build_endpoint_sink(
                 endpoints, EmitConfig.from_document(self.config), resolver
             )
         ]
-        function_defs = [fn for sink in sinks for fn in endpoint_function_defs(sink)]
+        function_defs = [
+            fn for sink in active_sinks for fn in endpoint_function_defs(sink)
+        ]
         owner_of: dict[str, Endpoint] = {}
+        variant_of: dict[str, str] = {}
         sink_imports: dict[str, set[str]] = {}
-        for sink in sinks:
+        for sink in active_sinks:
             owner_of.update(sink.owners)
-            for module, names in sink.imports.as_dict().items():
-                sink_imports.setdefault(module, set()).update(names)
+            variant_of.update(sink.variants)
+            merge_imports(sink_imports, sink.imports.as_dict())
         endpoints_module = self.config.endpoints_file.replace('.py', '')
         # BaseClient.__init__ assigns one attribute per auth scheme; a method
         # or resource accessor of that name must not shadow it.
@@ -1329,6 +586,7 @@ class Codegen(OpenAPIProcessor):
                 resolver,
                 resource_path_of,
                 owner_of=owner_of,
+                variant_of=variant_of,
                 sink_imports=sink_imports,
                 base_client_name='Client',
                 endpoints_module=endpoints_module,
@@ -1342,6 +600,7 @@ class Codegen(OpenAPIProcessor):
                 function_defs,
                 resolver,
                 owner_of=owner_of,
+                variant_of=variant_of,
                 sink_imports=sink_imports,
                 base_client_name='Client',
                 endpoints_module=endpoints_module,
@@ -1349,13 +608,7 @@ class Codegen(OpenAPIProcessor):
                 use_query=self.config.result_objects,
                 reserved_members=auth_members,
             )
-        write_mod(
-            body,
-            directory / '_clients.py',
-            format_code=self.format_output,
-            validate_code=self.validate_output,
-            http_module=self.config.http_library,
-        )
+        self._writer.write(body, directory / '_clients.py')
 
     def _resource_path_of(
         self, owner_of: dict[str, Endpoint]
@@ -1502,7 +755,7 @@ class Codegen(OpenAPIProcessor):
             if self.typegen.pydantic_version == 1
             else 'model_rebuild'
         )
-        cyclic: set[str] = getattr(self.typegen, '_cyclic', set())
+        cyclic = self.typegen.cyclic_models
         stmts: list[ast.stmt] = []
         for model_name in sorted(cyclic):
             if model_name in all_names:
@@ -1609,13 +862,7 @@ class Codegen(OpenAPIProcessor):
             ),
         )
 
-        write_mod(
-            body,
-            path,
-            format_code=self.format_output,
-            validate_code=self.validate_output,
-            http_module=self.config.http_library,
-        )
+        self._writer.write(body, path)
 
     def generate(self):
         """Generate the client, leaving the output directory untouched on failure.
@@ -1628,6 +875,10 @@ class Codegen(OpenAPIProcessor):
 
         Returns:
             The list of generated file paths, relative to the output directory.
+
+        Raises:
+            OutputError: If a file or directory cannot be written (the
+                ``OSError`` is its ``__cause__``).
         """
         self._load_schema()
 
@@ -1637,17 +888,30 @@ class Codegen(OpenAPIProcessor):
             )
 
         if not self._adapter.has_paths():
-            raise ValueError('OpenAPI spec has no paths to generate endpoints from')
+            raise SchemaValidationError(
+                self.config.source,
+                errors=['OpenAPI spec has no paths to generate endpoints from'],
+            )
 
         directory = UPath(self.config.output)
         existed = directory.exists()
         # Snapshot rather than generate-then-swap: client.py is deliberately
         # preserved across runs, as is anything else the user keeps in the
         # output directory, and a swap would discard both.
-        snapshot = _snapshot_directory(directory) if existed else None
+        try:
+            snapshot = _snapshot_directory(directory) if existed else None
+        except OSError as exc:
+            path = str(exc.filename) if exc.filename else str(directory)
+            raise OutputError(path, cause=exc) from exc
 
         try:
             return self._generate_into(directory)
+        except OSError as exc:
+            # Writes not routed through ModuleWriter (directories, py.typed,
+            # runtime helper modules, the client.py stub).
+            _restore_directory(directory, snapshot, existed=existed)
+            path = str(exc.filename) if exc.filename else str(directory)
+            raise OutputError(path, cause=exc) from exc
         except BaseException:
             _restore_directory(directory, snapshot, existed=existed)
             raise
@@ -1657,58 +921,75 @@ class Codegen(OpenAPIProcessor):
         directory.mkdir(parents=True, exist_ok=True)
 
         if not os.access(str(directory), os.W_OK):
-            raise RuntimeError(f'Directory {directory} is not writable')
+            raise OutputError(
+                str(directory),
+                cause=PermissionError(f'Directory {directory} is not writable'),
+            )
 
         generated_files: list[str] = []
         output_name = self.config.output
 
+        # Stage 1: extract endpoints (also registers inline request/response/
+        # parameter schemas on self.typegen).
         endpoints = self._generate_endpoints()
 
+        # Stage 2: emit models.py (depends on Stage 1 having registered all
+        # inline models).
         models_file = directory / self.config.models_file
         self._generate_models_file(models_file)
         generated_files.append(f'{output_name}/{self.config.models_file}')
 
         base_url = self._resolve_base_url()
 
+        # Stage 3: emit enabled runtime helper modules (_pagination, _export, ...).
         for written in write_enabled_features(self.config, directory, all_features()):
             generated_files.append(f'{output_name}/{written.name}')
 
-        # Generate client class
         client_name = self._get_client_class_name()
-
         client_style = self.config.client_style
 
-        # Check if module splitting is enabled
+        # Stage 4: emit endpoint module(s) (split or single-file).
         split_modules: list = []
+        endpoint_sinks: list[EmitSink] = []
+        endpoint_names: set[str] = set()
         if self.generate_endpoints:
             if self.config.module_split.enabled:
-                split_files, split_modules = self._generate_split_endpoints(
+                (
+                    split_files,
+                    split_modules,
+                    endpoint_sinks,
+                ) = self._generate_split_endpoints(
                     directory, models_file, endpoints, client_name
                 )
                 generated_files.extend(split_files)
             else:
                 endpoints_file = directory / self.config.endpoints_file
-                endpoint_names = self._generate_endpoint_file(endpoints_file, endpoints)
+                endpoint_names, endpoint_sinks = self._generate_endpoint_file(
+                    endpoints_file, endpoints
+                )
                 generated_files.append(f'{output_name}/{self.config.endpoints_file}')
-        else:
-            endpoint_names = set()
 
+        # Stage 5: emit _client.py, client.py stub, and optional _clients.py.
         client_files = self._generate_client_file(
             directory, endpoints, base_url, client_name
         )
         generated_files.extend(client_files)
 
-        # In client_style="client"/"resource", additionally emit Client /
-        # AsyncClient classes whose methods delegate to the generated free
-        # functions (routed to their split module when splitting is enabled).
         if self.generate_endpoints and client_style in ('client', 'resource'):
-            module_of = None
-            if self.config.module_split.enabled:
-                module_of = self._split_module_of(split_modules)
-            self._generate_client_layout_file(directory, endpoints, module_of=module_of)
+            module_of = (
+                self._split_module_of(split_modules)
+                if self.config.module_split.enabled
+                else None
+            )
+            self._generate_client_layout_file(
+                directory,
+                endpoints,
+                sinks=endpoint_sinks,
+                module_of=module_of,
+            )
             generated_files.append(f'{output_name}/_clients.py')
 
-        # Write __init__.py only if not using module splitting (splitting handles its own __init__.py)
+        # Stage 6: emit package __init__.py (split mode writes its own) and py.typed.
         if not self.config.module_split.enabled:
             self._generate_init_file(directory, endpoint_names, client_name)
             generated_files.append(f'{output_name}/__init__.py')
@@ -1849,7 +1130,7 @@ class Codegen(OpenAPIProcessor):
             body,
             all_names,
             '_client',
-            [f'Base{client_class_name}', *_exported_error_names()],
+            [f'Base{client_class_name}', *EXPORTED_ERROR_NAMES],
         )
 
         # Re-export runtime helpers from enabled feature modules.
@@ -1874,13 +1155,7 @@ class Codegen(OpenAPIProcessor):
 
         # Write __init__.py
         init_path = directory / '__init__.py'
-        write_mod(
-            body,
-            init_path,
-            format_code=self.format_output,
-            validate_code=self.validate_output,
-            http_module=self.config.http_library,
-        )
+        self._writer.write(body, init_path)
 
     def _generate_split_endpoints(
         self,
@@ -1888,7 +1163,7 @@ class Codegen(OpenAPIProcessor):
         models_file: UPath,
         endpoints: list[Endpoint],
         client_class_name: str,
-    ) -> tuple[list[str], list]:
+    ) -> tuple[list[str], list, list[EmitSink]]:
         """Generate split endpoint modules based on configuration.
 
         Args:
@@ -1898,17 +1173,31 @@ class Codegen(OpenAPIProcessor):
             client_class_name: Name of the client class (e.g., 'SwaggerPetstoreOpenAPI30Client').
 
         Returns:
-            A tuple of (relative file paths, emitted modules). The emitted
-            modules carry each module's path + function names, used to route
-            client-style methods to their function's module.
+            A tuple of (relative file paths, emitted modules, emitted sinks).
+            The emitted modules carry each module's path + function names, used
+            to route client-style methods to their function's module, and the
+            sinks carry the emitted function defs for ``_clients.py``.
         """
         from otterapi.codegen.splitting import (
             ModuleTreeBuilder,
             SplitModuleEmitter,
         )
 
-        # Build the module tree
-        builder = ModuleTreeBuilder(self.config.module_split)
+        # Build the module tree. Endpoint modules share the package root with
+        # the generated files, so their names must not collide with them.
+        reserved = frozenset(
+            {
+                self.config.models_file.removesuffix('.py'),
+                self.config.endpoints_file.removesuffix('.py'),
+                'endpoints',
+                'client',
+                '_client',
+                '_clients',
+                '__init__',
+                *(f.module_filename.removesuffix('.py') for f in all_features()),
+            }
+        )
+        builder = ModuleTreeBuilder(self.config.module_split, reserved)
         tree = builder.build(endpoints)
 
         # Emit the split modules
@@ -1917,7 +1206,7 @@ class Codegen(OpenAPIProcessor):
         root_reexports: list[ast.stmt] = []
         root_reexport_names: list[str] = []
         self._add_reexport(
-            root_reexports, root_reexport_names, '_client', _exported_error_names()
+            root_reexports, root_reexport_names, '_client', list(EXPORTED_ERROR_NAMES)
         )
         self._add_feature_reexports(root_reexports, root_reexport_names)
 
@@ -1950,7 +1239,7 @@ class Codegen(OpenAPIProcessor):
             tree=tree,
             typegen_types=self.typegen.types,
         )
-        self._endpoint_sinks = list(emitter.emitted_sinks)
+        emitted_sinks = list(emitter.emitted_sinks)
 
         # Collect generated file paths
         output_name = self.config.output
@@ -1964,7 +1253,7 @@ class Codegen(OpenAPIProcessor):
         # Add __init__.py files
         generated_files.append(f'{output_name}/__init__.py')
 
-        return generated_files, emitted
+        return generated_files, emitted, emitted_sinks
 
     def _get_client_class_name(self) -> str:
         """Get the client class name from config or derive from API title."""
@@ -1976,7 +1265,7 @@ class Codegen(OpenAPIProcessor):
         if self.openapi is not None and self._adapter.title():
             title = self._adapter.title()
             # Convert to PascalCase and add Client suffix
-            name = sanitize_identifier(title)
+            name = sanitize_identifier(title, escape_keywords=False)
             if not name.endswith('Client'):
                 name = f'{name}Client'
             return name
@@ -2038,7 +1327,7 @@ class Codegen(OpenAPIProcessor):
 
         # Add __all__ export (include the full per-status error hierarchy
         # so users can ``from .<pkg>._client import NotFoundError`` etc.).
-        body.append(_all(sorted([base_client_name, *_exported_error_names()])))
+        body.append(_all(sorted([base_client_name, *EXPORTED_ERROR_NAMES])))
         body.extend(logging_stmts)
 
         # Add the BaseAPIError + per-status subclass hierarchy.
@@ -2054,13 +1343,7 @@ class Codegen(OpenAPIProcessor):
 
         # Write _client.py (always regenerated)
         client_file = directory / '_client.py'
-        write_mod(
-            body,
-            client_file,
-            format_code=self.format_output,
-            validate_code=self.validate_output,
-            http_module=self.config.http_library,
-        )
+        self._writer.write(body, client_file)
         generated_files.append(f'{output_name}/_client.py')
 
         # Generate client.py stub (only if it doesn't exist)
@@ -2071,7 +1354,7 @@ class Codegen(OpenAPIProcessor):
                 base_class_name=base_client_name,
                 module_name='_client',
             )
-            user_client_file.write_text(stub_content)
+            user_client_file.write_text(stub_content, encoding='utf-8')
             generated_files.append(f'{output_name}/client.py')
 
         return generated_files

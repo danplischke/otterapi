@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import re
+from pathlib import Path
 
 from pydantic import TypeAdapter
 
@@ -10,6 +12,7 @@ from otterapi.codegen.types import TypeGenerator
 from otterapi.codegen.utils import sanitize_identifier, sanitize_parameter_field_name
 from otterapi.openapi import UniversalOpenAPI
 from otterapi.openapi.v3_2.v3_2 import Discriminator, OpenAPI, Schema
+from otterapi.tests.helpers import generate
 
 MINIMAL_SPEC = {
     'openapi': '3.0.0',
@@ -155,6 +158,86 @@ def test_sanitize_parameter_field_name_prefixes_digit_leading_names_with_field()
     assert sanitize_parameter_field_name('123abc') == 'field_123abc'
 
 
+def test_unified_sanitizers_handle_accents_keywords_and_env_names():
+    from otterapi.codegen.utils import (
+        to_attribute_name,
+        to_env_var_name,
+        to_module_name,
+        to_snake_case,
+    )
+
+    assert to_snake_case('caféName') == 'cafe_name'
+    assert to_snake_case('HTTPResponse') == 'http_response'
+    assert to_attribute_name('2fa') == 'n2fa'
+    assert to_module_name('UserProfiles') == 'user_profiles'
+    assert to_module_name('import') == 'import_'
+    assert to_module_name('123') == '_123'
+    assert to_module_name('---') == 'module'
+    assert to_env_var_name('apiKey') == 'API_KEY'
+    assert to_env_var_name('class') == 'CLASS'
+    assert sanitize_parameter_field_name('class!') == 'class_'
+    assert sanitize_parameter_field_name('!!!') == 'field'
+    assert sanitize_identifier('class') == 'class_'
+
+
+def test_keyword_escaping_does_not_leak_into_enum_members_or_name_fragments(
+    tmp_path: Path,
+):
+    # Keyword escaping applies to whole class names only: upper-cased enum
+    # members and prefixes/suffixes built from keywords are never keywords.
+    spec = {
+        'openapi': '3.0.3',
+        'info': {'title': 'Keywords', 'version': '1'},
+        'servers': [{'url': 'https://kw.test'}],
+        'paths': {
+            '/import': {
+                'post': {
+                    'operationId': 'import',
+                    'requestBody': {
+                        'content': {
+                            'application/json': {
+                                'schema': {'type': 'string', 'enum': ['csv', 'json']}
+                            }
+                        }
+                    },
+                    'responses': {
+                        '200': {
+                            'description': 'ok',
+                            'content': {
+                                'application/json': {
+                                    'schema': {'$ref': '#/components/schemas/Flight'}
+                                }
+                            },
+                        }
+                    },
+                }
+            }
+        },
+        'components': {
+            'schemas': {
+                'None': {'type': 'object', 'properties': {'id': {'type': 'integer'}}},
+                'Flight': {
+                    'type': 'object',
+                    'properties': {
+                        'owner': {'$ref': '#/components/schemas/None'},
+                        'class': {'type': 'string', 'enum': ['economy', 'first']},
+                        'op': {'type': 'string', 'enum': ['None', 'in', 'try', 'ok']},
+                    },
+                },
+            }
+        },
+    }
+    out = generate(spec, tmp_path / 'kw')
+    models = (out / 'models.py').read_text()
+    assert 'class FlightClass(' in models
+    assert 'class None_(' in models
+    for member in ('NONE', 'IN', 'TRY', 'OK'):
+        assert re.search(rf'^\s+{member} = ', models, re.MULTILINE), member
+    assert not re.search(r'^\s+(NONE|IN|TRY)_ = ', models, re.MULTILINE)
+    assert 'class importRequestBodyEnum(' in models
+    assert 'import_' not in models
+
+
 def test_nullable_string_enum_type_array_generates_str_enum_base():
     typegen = _typegen()
     enum_type = typegen.schema_to_type(
@@ -168,3 +251,25 @@ def test_nullable_string_enum_type_array_generates_str_enum_base():
     # test is the `StrEnum` base emitted for a nullable (type-array) string
     # enum, so assert on the base list rather than the exact class name.
     assert 'class NullableStatusEnum(StrEnum):' in enum_source
+
+
+def _annotation(schema: dict) -> str:
+    type_ = _typegen().schema_to_type(Schema.model_validate(schema))
+    assert type_.annotation_ast is not None
+    return _unparse(type_.annotation_ast)
+
+
+def test_const_emits_a_literal():
+    assert _annotation({'const': 'x'}) == "Literal['x']"
+    assert _annotation({'type': 'integer', 'const': 3}) == 'Literal[3]'
+    assert _annotation({'type': 'boolean', 'const': True}) == 'Literal[True]'
+
+
+def test_type_array_keeps_every_member():
+    assert (
+        _annotation({'type': ['array', 'null'], 'items': {'type': 'string'}})
+        == 'list[str] | None'
+    )
+    assert _annotation({'type': ['string', 'integer']}) == 'str | int'
+    assert _annotation({'type': ['string', 'integer', 'null']}) == 'str | int | None'
+    assert _annotation({'type': ['string', 'null']}) == 'str | None'

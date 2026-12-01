@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -303,3 +304,107 @@ class TestUnresolvableServers:
 
         with pytest.raises(Exception, match=r'-b/--base-url'):
             _generate(spec_file, tmp_path / 'client')
+
+
+class TestOutputErrors:
+    def test_module_writer_wraps_os_errors(self, tmp_path: Path):
+        from otterapi.codegen.utils import ModuleWriter
+        from otterapi.exceptions import OutputError
+
+        blocker = tmp_path / 'blocker'
+        blocker.write_text('', encoding='utf-8')
+        target = blocker / 'pkg' / 'models.py'
+        with pytest.raises(OutputError) as exc:
+            ModuleWriter(format_code=False).write([ast.Pass()], target)
+        assert exc.value.output_path == str(target)
+        assert isinstance(exc.value.__cause__, OSError)
+
+    def test_unwritable_output_directory_is_an_output_error(self, tmp_path: Path):
+        from otterapi.exceptions import OutputError
+
+        spec = tmp_path / 'spec.yaml'
+        spec.write_text(yaml.safe_dump(VALID_SPEC), encoding='utf-8')
+        blocker = tmp_path / 'blocker'
+        blocker.write_text('', encoding='utf-8')
+        with pytest.raises(OutputError) as exc:
+            generate(spec, blocker / 'client', format_output=False)
+        # Which path the OS blames (blocker or blocker/client) differs by platform.
+        assert str(exc.value.output_path).startswith(str(blocker))
+        assert isinstance(exc.value.__cause__, OSError)
+
+    def test_failure_writing_a_later_file_is_an_output_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from otterapi.exceptions import OutputError
+
+        def refuse(self, *args, **kwargs):
+            raise PermissionError(13, 'Permission denied', str(self))
+
+        # py.typed is written with touch(), not through ModuleWriter.
+        monkeypatch.setattr(Path, 'touch', refuse)
+        out = tmp_path / 'client'
+        with pytest.raises(OutputError) as exc:
+            generate(VALID_SPEC, out, format_output=False)
+        assert exc.value.output_path == str(out / 'py.typed')
+        assert isinstance(exc.value.__cause__, PermissionError)
+        assert not out.exists()  # still rolled back
+
+
+class TestRollbackIsBestEffort:
+    @pytest.mark.skipif(sys.platform == 'win32', reason='needs POSIX permission bits')
+    def test_one_unrestorable_file_does_not_lose_the_rest(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        """A read-only subdirectory and a directory squatting on models.py."""
+        out = tmp_path / 'client'
+        out.mkdir()
+        (out / 'client.py').write_text('# hand-written', encoding='utf-8')
+        (out / 'models.py').mkdir()
+        (out / 'models.py' / 'x.txt').write_text('x', encoding='utf-8')
+        keep = out / 'zz_keep'
+        keep.mkdir()
+        (keep / 'a.txt').write_text('keep', encoding='utf-8')
+        keep.chmod(0o555)
+        try:
+            with pytest.raises(Exception):
+                generate(VALID_SPEC, out, format_output=False)
+        finally:
+            keep.chmod(0o755)
+
+        assert (out / 'client.py').read_text(encoding='utf-8') == '# hand-written'
+        assert (keep / 'a.txt').read_text(encoding='utf-8') == 'keep'
+        assert (out / 'models.py' / 'x.txt').read_text(encoding='utf-8') == 'x'
+
+    def test_failures_are_collected_into_the_warning(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        from upath import UPath
+
+        from otterapi.codegen.codegen import _restore_directory
+
+        out = tmp_path / 'client'
+        out.mkdir()
+        (out / 'blocked').mkdir()
+        snapshot = {'blocked': b'file', 'ok.txt': b'ok'}
+        with caplog.at_level('WARNING'):
+            _restore_directory(UPath(out), snapshot, existed=True)
+
+        assert (out / 'ok.txt').read_bytes() == b'ok'
+        assert 'could not fully roll back' in caplog.text.lower()
+        assert 'blocked' in caplog.text
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='needs POSIX permission bits')
+    def test_unreadable_file_in_output_is_an_output_error(self, tmp_path: Path):
+        from otterapi.exceptions import OutputError
+
+        out = tmp_path / 'client'
+        out.mkdir()
+        secret = out / 'secret.txt'
+        secret.write_text('s', encoding='utf-8')
+        secret.chmod(0)
+        try:
+            with pytest.raises(OutputError) as exc:
+                generate(VALID_SPEC, out, format_output=False)
+        finally:
+            secret.chmod(0o644)
+        assert isinstance(exc.value.__cause__, PermissionError)

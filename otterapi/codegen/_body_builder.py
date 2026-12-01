@@ -16,9 +16,19 @@ fixtures in ``otterapi/tests/fixtures/golden``).
 from __future__ import annotations
 
 import ast
+import textwrap
 from typing import Self
 
 from otterapi.codegen.ast_utils import _assign, _attr, _call, _name
+
+
+def clean_docstring(docstring: str) -> str:
+    """Clean and normalize a docstring by removing excess indentation.
+
+    Adds leading and trailing newlines to create blank lines before and
+    after the docstring content when rendered.
+    """
+    return '\n' + textwrap.dedent(f'\n{docstring}\n').strip() + '\n'
 
 
 class BodyStatementBuilder:
@@ -56,10 +66,6 @@ class BodyStatementBuilder:
 
     def add_docstring(self, content: str) -> Self:
         """Append a module/function docstring as ``Expr(Constant(...))``."""
-        # Local import keeps the module decoupled from the heavy
-        # endpoints.py at import time.
-        from otterapi.codegen.endpoints import clean_docstring
-
         self._stmts.append(ast.Expr(value=ast.Constant(value=clean_docstring(content))))
         return self
 

@@ -51,6 +51,13 @@ class TestBackoffSleep:
             _backoff_sleep(0, 0.5, _resp(retry_after='not-a-number'))
             mock_sleep.assert_called_once_with(0.5)
 
+    @pytest.mark.parametrize('retry_after', ['-1', 'nan', 'inf', '1e309'])
+    def test_out_of_range_retry_after_falls_back_to_exponential(self, retry_after):
+        # time.sleep() raises on negative/NaN and overflows on infinity.
+        with patch('time.sleep') as mock_sleep:
+            _backoff_sleep(0, 0.5, _resp(retry_after=retry_after))
+            mock_sleep.assert_called_once_with(0.5)
+
     def test_no_retry_after_uses_backoff(self):
         with patch('time.sleep') as mock_sleep:
             _backoff_sleep(0, 0.5, _resp(retry_after=None))
@@ -85,4 +92,11 @@ class TestBackoffSleepAsync:
     async def test_invalid_retry_after_falls_back(self):
         with patch('asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
             await _backoff_sleep_async(0, 0.5, _resp(retry_after='bad'))
+            mock_sleep.assert_called_once_with(0.5)
+
+    @pytest.mark.asyncio
+    async def test_infinite_retry_after_falls_back(self):
+        # asyncio.sleep(inf) would never return.
+        with patch('asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
+            await _backoff_sleep_async(0, 0.5, _resp(retry_after='inf'))
             mock_sleep.assert_called_once_with(0.5)

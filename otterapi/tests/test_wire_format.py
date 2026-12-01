@@ -15,6 +15,7 @@ Python-mode ``model_dump()`` on request bodies.
 from __future__ import annotations
 
 import ast
+import asyncio
 import datetime
 import json
 from pathlib import Path
@@ -310,6 +311,60 @@ class TestQueryParams:
         mod.search(filter={'k': 'v'}, client=rec.bind(mod.Client()))
         assert rec.query == 'filter%5Bk%5D=v'
 
+    def test_same_name_in_several_locations_keeps_each_style(self, tmp_path: Path):
+        """Styles are looked up per location, so a shared wire name cannot collide."""
+        array = {'type': 'array', 'items': {'type': 'string'}}
+        mod = _generate(
+            tmp_path,
+            _spec(
+                {
+                    '/items/{id}': {
+                        'get': {
+                            'operationId': 'getItem',
+                            'parameters': [
+                                {
+                                    'name': 'id',
+                                    'in': 'path',
+                                    'required': True,
+                                    'style': 'label',
+                                    'explode': False,
+                                    'schema': array,
+                                },
+                                {
+                                    'name': 'id',
+                                    'in': 'query',
+                                    'style': 'form',
+                                    'explode': False,
+                                    'schema': array,
+                                },
+                                {
+                                    'name': 'id',
+                                    'in': 'header',
+                                    'style': 'simple',
+                                    'explode': True,
+                                    'schema': {'type': 'object'},
+                                },
+                            ],
+                            'responses': _OK,
+                        }
+                    }
+                }
+            ),
+            'wire_style_per_location',
+        )
+        rec = Recorder()
+        # Python names are deduplicated in declaration order: path, query, header.
+        mod.get_item(
+            ['a', 'b'],
+            id_2=['c', 'd'],
+            id_3={'k': 'v', 'n': '1'},
+            client=rec.bind(mod.Client()),
+        )
+        assert rec.url.path == '/items/.a,b'
+        assert rec.query == 'id=c%2Cd'
+        assert rec.request is not None
+        assert rec.request.headers['id'] == 'k=v,n=1'
+
 
 # ---------------------------------------------------------------------------
 # Header parameters
@@ -413,6 +468,17 @@ class TestPathParams:
         assert rec.url.raw_path == b'/items/a%2Fb%3Fevil%3D1'
         assert rec.query == ''
 
+    @pytest.mark.parametrize('value', ['.', '..'])
+    def test_dot_segment_path_param_is_rejected(self, tmp_path: Path, value: str):
+        """'.'/'..' stay unencoded and would be resolved as dot-segments."""
+        mod = _generate(tmp_path, self.PATH_SPEC, 'wire_path_dots')
+        rec = Recorder()
+        with pytest.raises(ValueError, match=r"must not be '\.' or '\.\.'"):
+            mod.get_item(value, client=rec.bind(mod.Client()))
+        assert rec.request is None
+        mod.get_item('...', client=rec.bind(mod.Client()))
+        assert rec.url.raw_path == b'/items/...'
+
     def test_ordinary_path_param_is_unchanged(self, tmp_path: Path):
         mod = _generate(tmp_path, self.PATH_SPEC, 'wire_path_plain')
         rec = Recorder()
@@ -449,6 +515,47 @@ class TestPathParams:
         status_enum = _sole_enum(mod)
         mod.get_item(status_enum.ACTIVE, client=rec.bind(mod.Client()))
         assert rec.url.raw_path == b'/items/active'
+
+    @pytest.mark.parametrize(
+        ('style', 'explode', 'expected'),
+        [
+            ('label', False, b'/items/.a,b'),
+            ('label', True, b'/items/.a.b'),
+            ('matrix', False, b'/items/;ids=a,b'),
+            ('matrix', True, b'/items/;ids=a;ids=b'),
+        ],
+    )
+    def test_array_path_param_styles(
+        self, tmp_path: Path, style: str, explode: bool, expected: bytes
+    ):
+        """Exploded label/matrix arrays repeat the style separator (OAS style table)."""
+        spec = _spec(
+            {
+                '/items/{ids}': {
+                    'get': {
+                        'operationId': 'getItems',
+                        'parameters': [
+                            {
+                                'name': 'ids',
+                                'in': 'path',
+                                'required': True,
+                                'style': style,
+                                'explode': explode,
+                                'schema': {
+                                    'type': 'array',
+                                    'items': {'type': 'string'},
+                                },
+                            }
+                        ],
+                        'responses': _OK,
+                    }
+                }
+            }
+        )
+        mod = _generate(tmp_path, spec, f'wire_path_{style}_{explode}'.lower())
+        rec = Recorder()
+        mod.get_items(['a', 'b'], client=rec.bind(mod.Client()))
+        assert rec.url.raw_path == expected
 
 
 # ---------------------------------------------------------------------------
@@ -519,6 +626,48 @@ class TestRequestBody:
         rec = Recorder()
         mod.place_order(body=mod.models.Order(id=3), client=rec.bind(mod.Client()))
         assert rec.body == '{"id":3}'
+
+    @pytest.mark.parametrize('keyword', ['oneOf', 'anyOf'])
+    def test_union_body_sends_the_model(self, tmp_path: Path, keyword: str):
+        """A oneOf/anyOf body is a union annotation, not a model with model_dump()."""
+        pet = {
+            'type': 'object',
+            'properties': {
+                'name': {'type': 'string'},
+                'born': {'type': 'string', 'format': 'date-time'},
+            },
+        }
+        spec = _spec(
+            {
+                '/pets': {
+                    'post': {
+                        'operationId': 'addPet',
+                        'requestBody': {
+                            'required': True,
+                            'content': {
+                                'application/json': {
+                                    'schema': {
+                                        keyword: [
+                                            {'$ref': '#/components/schemas/Cat'},
+                                            {'$ref': '#/components/schemas/Dog'},
+                                        ]
+                                    }
+                                }
+                            },
+                        },
+                        'responses': _OK,
+                    }
+                }
+            },
+            {'Cat': pet, 'Dog': {**pet, 'required': ['name']}},
+        )
+        mod = _generate(tmp_path, spec, f'wire_body_{keyword.lower()}')
+        rec = Recorder()
+        mod.add_pet(
+            mod.models.Dog(name='Rex', born=datetime.datetime(2024, 1, 2)),
+            client=rec.bind(mod.Client()),
+        )
+        assert json.loads(rec.body) == {'name': 'Rex', 'born': '2024-01-02T00:00:00'}
 
 
 def _multipart_spec() -> dict:
@@ -782,3 +931,275 @@ class TestHttpLibrary:
         client._sync_client = httpx.Client(transport=httpx.MockTransport(handler))
         mod.place_order(mod.models.Order(id=7), client=client)
         assert sent[0].content == b'{"id":7}'
+
+
+# ---------------------------------------------------------------------------
+# Cookie parameters & content-based parameters
+# ---------------------------------------------------------------------------
+
+
+class TestCookieAndContentParameters:
+    def test_cookie_parameters_are_sent_in_cookie_header(self, tmp_path: Path):
+        spec = {
+            'openapi': '3.1.0',
+            'info': {'title': 'Cookies', 'version': '1.0'},
+            'servers': [{'url': 'https://api.example.com'}],
+            'paths': {
+                '/profile': {
+                    'get': {
+                        'operationId': 'getProfile',
+                        'parameters': [
+                            {
+                                'name': 'session_id',
+                                'in': 'cookie',
+                                'required': True,
+                                'schema': {'type': 'string'},
+                            },
+                            {
+                                'name': 'theme',
+                                'in': 'cookie',
+                                'required': False,
+                                'schema': {'type': 'string'},
+                            },
+                        ],
+                        'responses': {'200': {'description': 'ok'}},
+                    }
+                }
+            },
+        }
+        mod = _generate(tmp_path, spec, 'wire_cookies')
+        rec = Recorder()
+        client = rec.bind(mod.Client())
+        mod.get_profile('abc123', theme='dark', client=client)
+        assert rec.request is not None
+        assert rec.request.headers.get('cookie') == 'session_id=abc123; theme=dark'
+
+        # Bytes outside the RFC 6265 cookie-octet set are percent-encoded, so a
+        # ';' cannot inject another cookie; token/base64 values stay verbatim.
+        mod.get_profile('aGk=+/', theme='dark; admin=1', client=client)
+        assert rec.request.headers.get('cookie') == (
+            'session_id=aGk=+/; theme=dark%3B%20admin=1'
+        )
+
+        # Optional unset cookie is omitted, and existing Cookie header is preserved.
+        rec2 = Recorder()
+        client_with_cookie = rec2.bind(mod.Client(headers={'Cookie': 'existing=1'}))
+        mod.get_profile('xyz', client=client_with_cookie)
+        assert rec2.request is not None
+        assert rec2.request.headers.get('cookie') == 'existing=1; session_id=xyz'
+
+        # Cookie headers spelt in different cases (a default plus a per-call
+        # one) fold into the single ``; ``-joined line RFC 6265 allows.
+        rec_case = Recorder()
+        mixed = rec_case.bind(mod.Client(headers={'cookie': 'a=1'}))
+        mod.get_profile('xyz', client=mixed, headers={'Cookie': 'b=2'})
+        assert rec_case.request is not None
+        assert rec_case.request.headers.get_list('cookie') == [
+            'a=1; b=2; session_id=xyz'
+        ]
+
+        # Cookies in the caller's httpx cookie jar still go out alongside the
+        # cookie parameters (an explicit Cookie header would make httpx skip
+        # the jar), on both the sync and the async path.
+        rec3 = Recorder()
+        jar_client = mod.Client(
+            http_client=httpx2.Client(cookies={'jar': 'J'}, transport=rec3.transport()),
+            async_http_client=httpx2.AsyncClient(
+                cookies={'jar': 'J'}, transport=rec3.transport()
+            ),
+        )
+        mod.get_profile('abc', client=jar_client)
+        assert rec3.request is not None
+        assert rec3.request.headers.get('cookie') == 'jar=J; session_id=abc'
+        asyncio.run(mod.async_get_profile('def', client=jar_client))
+        assert rec3.request.headers.get('cookie') == 'jar=J; session_id=def'
+
+    def test_content_based_json_parameters_are_typed_and_serialized(
+        self, tmp_path: Path
+    ):
+        spec = {
+            'openapi': '3.1.0',
+            'info': {'title': 'ContentParams', 'version': '1.0'},
+            'servers': [{'url': 'https://api.example.com'}],
+            'components': {
+                'schemas': {
+                    'Filter': {
+                        'type': 'object',
+                        'properties': {
+                            'color': {'type': 'string'},
+                            'min_size': {'type': 'integer'},
+                        },
+                        'required': ['color'],
+                    }
+                }
+            },
+            'paths': {
+                '/items': {
+                    'get': {
+                        'operationId': 'listItems',
+                        'parameters': [
+                            {
+                                'name': 'filter',
+                                'in': 'query',
+                                'required': True,
+                                'content': {
+                                    'application/json': {
+                                        'schema': {
+                                            '$ref': '#/components/schemas/Filter'
+                                        }
+                                    }
+                                },
+                            },
+                            {
+                                'name': 'filters',
+                                'in': 'query',
+                                'required': False,
+                                'content': {
+                                    'application/json': {
+                                        'schema': {
+                                            'type': 'array',
+                                            'items': {
+                                                '$ref': '#/components/schemas/Filter'
+                                            },
+                                        }
+                                    }
+                                },
+                            },
+                            {
+                                'name': 'X-Meta',
+                                'in': 'header',
+                                'required': False,
+                                'content': {
+                                    'application/json': {
+                                        'schema': {
+                                            '$ref': '#/components/schemas/Filter'
+                                        }
+                                    }
+                                },
+                            },
+                        ],
+                        'responses': {'200': {'description': 'ok'}},
+                    }
+                }
+            },
+        }
+        mod = _generate(tmp_path, spec, 'wire_content_params')
+        rec = Recorder()
+        client = rec.bind(mod.Client())
+        flt = mod.models.Filter(color='red', min_size=3)
+        mod.list_items(
+            flt, filters=[mod.models.Filter(color='blue')], X_Meta=flt, client=client
+        )
+        assert rec.request is not None
+        assert rec.request.url.params['filter'] == '{"color": "red", "min_size": 3}'
+        assert rec.request.url.params['filters'] == '[{"color": "blue"}]'
+        assert rec.request.headers.get('x-meta') == '{"color": "red", "min_size": 3}'
+
+    def test_content_based_path_cookie_and_array_header_json_params(
+        self, tmp_path: Path
+    ):
+        spec = {
+            'openapi': '3.1.0',
+            'info': {'title': 'ContentAll', 'version': '1.0'},
+            'servers': [{'url': 'https://api.example.com'}],
+            'paths': {
+                '/items/{coord}': {
+                    'get': {
+                        'operationId': 'getByCoord',
+                        'parameters': [
+                            {
+                                'name': 'coord',
+                                'in': 'path',
+                                'required': True,
+                                'content': {
+                                    'application/json': {
+                                        'schema': {
+                                            'type': 'object',
+                                            'properties': {'x': {'type': 'integer'}},
+                                        }
+                                    }
+                                },
+                            },
+                            {
+                                'name': 'X-Tags',
+                                'in': 'header',
+                                'required': False,
+                                'content': {
+                                    'application/json': {
+                                        'schema': {
+                                            'type': 'array',
+                                            'items': {'type': 'string'},
+                                        }
+                                    }
+                                },
+                            },
+                            {
+                                'name': 'prefs',
+                                'in': 'cookie',
+                                'required': False,
+                                'content': {
+                                    'application/json': {
+                                        'schema': {
+                                            'type': 'array',
+                                            'items': {'type': 'string'},
+                                        }
+                                    }
+                                },
+                            },
+                        ],
+                        'responses': {'200': {'description': 'ok'}},
+                    }
+                }
+            },
+        }
+        mod = _generate(tmp_path, spec, 'wire_content_all')
+        rec = Recorder()
+        client = rec.bind(mod.Client())
+        mod.get_by_coord({'x': 5}, X_Tags=['a', 'b'], prefs=['p1'], client=client)
+        assert rec.request is not None
+        assert rec.request.url.raw_path == b'/items/%7B%22x%22%3A%205%7D'
+        assert rec.request.headers.get('x-tags') == '["a", "b"]'
+        # Quotes are not RFC 6265 cookie-octets, so they are percent-encoded.
+        assert rec.request.headers.get('cookie') == 'prefs=[%22p1%22]'
+
+    def test_before_request_can_mutate_cookies_and_crlf_is_rejected(
+        self, tmp_path: Path
+    ):
+        spec = {
+            'openapi': '3.1.0',
+            'info': {'title': 'CookieHook', 'version': '1.0'},
+            'servers': [{'url': 'https://api.example.com'}],
+            'paths': {
+                '/me': {
+                    'get': {
+                        'operationId': 'getMe',
+                        'parameters': [
+                            {
+                                'name': 'sid',
+                                'in': 'cookie',
+                                'required': True,
+                                'schema': {'type': 'string'},
+                            }
+                        ],
+                        'responses': {'200': {'description': 'ok'}},
+                    }
+                }
+            },
+        }
+        mod = _generate(tmp_path, spec, 'wire_cookie_hook')
+
+        class HookClient(mod.Client):
+            def _before_request(self, request: dict) -> dict:
+                request['cookies'] = {**(request.get('cookies') or {}), 'extra': 'yes'}
+                return request
+
+        rec = Recorder()
+        client = rec.bind(HookClient())
+        mod.get_me('tok', client=client)
+        assert rec.request is not None
+        assert rec.request.headers.get('cookie') == 'sid=tok; extra=yes'
+
+        with pytest.raises(ValueError, match='CR/LF'):
+            mod.get_me('bad\r\nX-Injected: 1', client=client)
+        with pytest.raises(ValueError, match='control characters'):
+            mod.get_me('bad\x00value', client=client)

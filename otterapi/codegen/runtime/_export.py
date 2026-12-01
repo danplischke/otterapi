@@ -25,6 +25,7 @@ import functools
 import json
 import types
 from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Iterator
+from contextlib import contextmanager
 from datetime import date, datetime, time
 from decimal import Decimal
 from enum import Enum
@@ -126,24 +127,48 @@ def _arrow_sanitize(value: Any) -> Any:
     return value
 
 
-def _row_to_arrow_dict(
-    row: Row,
-    model: ModelSpec,
-    *,
-    _string_fields: frozenset[str] = frozenset(),
-) -> dict[str, Any]:
-    """Normalize a row to a pyarrow-native dict for Parquet writes.
+def _json_scalar(value: Any) -> Any:
+    """``json.dumps`` fallback for the native values a Python-mode dump keeps."""
+    if isinstance(value, (date, time)):
+        return value.isoformat()
+    return str(value)
 
-    ``_string_fields`` names fields whose schema type is ``pa.string()`` but
-    whose Python value may not be a ``str`` (e.g. ``Union[int, str]`` falls
-    back to string in the schema).  Those values are coerced with ``str()``.
+
+def _fit_to_arrow(value: Any, arrow_type: Any, pa) -> Any:
+    """Shape a sanitized value to match ``arrow_type``.
+
+    Where the schema fell back to ``pa.string()`` -- an opaque union, a
+    ``dict``, or a recursive model reference -- the value may not be a
+    ``str``: containers are JSON-encoded and anything else goes through
+    ``str()``. Structs and lists are walked so the fallback applies at any
+    depth.
     """
+    if value is None:
+        return None
+    if pa.types.is_string(arrow_type):
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, default=_json_scalar)
+        return str(value)
+    if pa.types.is_struct(arrow_type) and isinstance(value, dict):
+        return {
+            child.name: _fit_to_arrow(value.get(child.name), child.type, pa)
+            for child in (arrow_type.field(i) for i in range(arrow_type.num_fields))
+        }
+    if pa.types.is_list(arrow_type) and isinstance(value, list):
+        return [_fit_to_arrow(item, arrow_type.value_type, pa) for item in value]
+    return value
+
+
+def _row_to_arrow_dict(row: Row, model: ModelSpec, schema: pa.Schema) -> dict[str, Any]:
+    """Normalize a row to a pyarrow-native dict matching ``schema``."""
+    pa, _pq = _require_pyarrow()
     raw = _as_model_instance(row, model).model_dump(mode='python')
     result = {key: _arrow_sanitize(value) for key, value in raw.items()}
-    for name in _string_fields:
-        val = result.get(name)
-        if val is not None and not isinstance(val, str):
-            result[name] = str(val)
+    for field in schema:
+        if field.name in result:
+            result[field.name] = _fit_to_arrow(result[field.name], field.type, pa)
     return result
 
 
@@ -183,6 +208,39 @@ def _stringify_cell(value: Any) -> Any:
     return str(value)
 
 
+@contextmanager
+def _open_csv_writer(
+    path: PathLike,
+    *,
+    model: ModelSpec,
+    delimiter: str,
+    header: bool,
+) -> Iterator[Callable[[list[Row]], int]]:
+    """Open a CSV/TSV file and yield a batch-writing callback returning rows written."""
+    fieldnames = _model_fields(model)
+    target = _as_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open('w', encoding='utf-8', newline='') as fh:
+        writer = csv.DictWriter(
+            fh,
+            fieldnames=fieldnames,
+            delimiter=delimiter,
+            extrasaction='ignore',
+        )
+        if header:
+            writer.writeheader()
+
+        def write_batch(batch: list[Row]) -> int:
+            for row in batch:
+                record = _row_to_dict(row, model)
+                writer.writerow(
+                    {key: _stringify_cell(record.get(key)) for key in fieldnames}
+                )
+            return len(batch)
+
+        yield write_batch
+
+
 def to_csv(
     rows: Iterable[Row],
     path: PathLike,
@@ -196,26 +254,12 @@ def to_csv(
 
     Returns the number of rows written.
     """
-    fieldnames = _model_fields(model)
-    target = _as_path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
     written = 0
-    with target.open('w', encoding='utf-8', newline='') as fh:
-        writer = csv.DictWriter(
-            fh,
-            fieldnames=fieldnames,
-            delimiter=delimiter,
-            extrasaction='ignore',
-        )
-        if header:
-            writer.writeheader()
+    with _open_csv_writer(
+        path, model=model, delimiter=delimiter, header=header
+    ) as write_batch:
         for batch in _chunks(rows, batch_size):
-            for row in batch:
-                record = _row_to_dict(row, model)
-                writer.writerow(
-                    {key: _stringify_cell(record.get(key)) for key in fieldnames}
-                )
-                written += 1
+            written += write_batch(batch)
     return written
 
 
@@ -248,26 +292,12 @@ async def to_csv_async(
     batch_size: int = 1000,
 ) -> int:
     """Async variant of :func:`to_csv`. Disk I/O remains synchronous."""
-    fieldnames = _model_fields(model)
-    target = _as_path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
     written = 0
-    with target.open('w', encoding='utf-8', newline='') as fh:
-        writer = csv.DictWriter(
-            fh,
-            fieldnames=fieldnames,
-            delimiter=delimiter,
-            extrasaction='ignore',
-        )
-        if header:
-            writer.writeheader()
+    with _open_csv_writer(
+        path, model=model, delimiter=delimiter, header=header
+    ) as write_batch:
         async for batch in _achunks(rows, batch_size):
-            for row in batch:
-                record = _row_to_dict(row, model)
-                writer.writerow(
-                    {key: _stringify_cell(record.get(key)) for key in fieldnames}
-                )
-                written += 1
+            written += write_batch(batch)
     return written
 
 
@@ -295,6 +325,24 @@ async def to_tsv_async(
 # -----------------------------------------------------------------------------
 
 
+@contextmanager
+def _open_jsonl_writer(
+    path: PathLike, *, model: ModelSpec
+) -> Iterator[Callable[[list[Row]], int]]:
+    """Open a JSONL file and yield a batch-writing callback returning rows written."""
+    target = _as_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open('w', encoding='utf-8') as fh:
+
+        def write_batch(batch: list[Row]) -> int:
+            for row in batch:
+                fh.write(_as_model_instance(row, model).model_dump_json())
+                fh.write('\n')
+            return len(batch)
+
+        yield write_batch
+
+
 def to_jsonl(
     rows: Iterable[Row],
     path: PathLike,
@@ -306,16 +354,10 @@ def to_jsonl(
 
     Returns the number of rows written.
     """
-    target = _as_path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
     written = 0
-    with target.open('w', encoding='utf-8') as fh:
+    with _open_jsonl_writer(path, model=model) as write_batch:
         for batch in _chunks(rows, batch_size):
-            for row in batch:
-                line = _as_model_instance(row, model).model_dump_json()
-                fh.write(line)
-                fh.write('\n')
-                written += 1
+            written += write_batch(batch)
     return written
 
 
@@ -327,16 +369,10 @@ async def to_jsonl_async(
     batch_size: int = 1000,
 ) -> int:
     """Async variant of :func:`to_jsonl`."""
-    target = _as_path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
     written = 0
-    with target.open('w', encoding='utf-8') as fh:
+    with _open_jsonl_writer(path, model=model) as write_batch:
         async for batch in _achunks(rows, batch_size):
-            for row in batch:
-                line = _as_model_instance(row, model).model_dump_json()
-                fh.write(line)
-                fh.write('\n')
-                written += 1
+            written += write_batch(batch)
     return written
 
 
@@ -414,7 +450,9 @@ def _enum_arrow_type(inner: Any, pa) -> Any:
     return pa.string()
 
 
-def _collection_arrow_type(origin: Any, inner: Any, pa) -> Any:
+def _collection_arrow_type(
+    origin: Any, inner: Any, pa, seen: frozenset[type] = frozenset()
+) -> Any:
     """Map a list/tuple/set/dict origin to an Arrow type, or ``None`` if not one."""
     if origin in (list, tuple, set, frozenset):
         args = get_args(inner)
@@ -427,11 +465,11 @@ def _collection_arrow_type(origin: Any, inner: Any, pa) -> Any:
         if origin is tuple:
             if len(args) == 2 and args[1] is Ellipsis:
                 # tuple[T, ...] - homogeneous variable-length
-                return pa.list_(_python_type_to_arrow(first, pa))
+                return pa.list_(_python_type_to_arrow(first, pa, seen))
             if len(args) > 1:
                 # tuple[A, B, ...] - heterogeneous, no native Parquet type
                 return pa.string()
-        return pa.list_(_python_type_to_arrow(first, pa))
+        return pa.list_(_python_type_to_arrow(first, pa, seen))
 
     if origin is dict:
         return pa.string()  # JSON-encoded fallback (keeps schema simple).
@@ -474,8 +512,15 @@ def _scalar_arrow_type(inner: Any, pa) -> Any:
     return None
 
 
-def _python_type_to_arrow(annotation: Any, pa) -> pa.DataType:
-    """Map a Python/Pydantic annotation to a pyarrow DataType."""
+def _python_type_to_arrow(
+    annotation: Any, pa, seen: frozenset[type] = frozenset()
+) -> pa.DataType:
+    """Map a Python/Pydantic annotation to a pyarrow DataType.
+
+    ``seen`` holds the models being expanded on the way here. A model that
+    contains itself (directly or through others) has no finite struct type, so
+    a repeat occurrence becomes a JSON string column instead.
+    """
     inner, _nullable = _unwrap_optional(annotation)
     # Strip any remaining Annotated wrapper (e.g. inside Optional[AwareDatetime]).
     inner = _strip_annotated(inner)
@@ -483,11 +528,14 @@ def _python_type_to_arrow(annotation: Any, pa) -> pa.DataType:
 
     if isinstance(inner, type) and issubclass(inner, BaseModel):
         model_cls: type[BaseModel] = inner
+        if model_cls in seen:
+            return pa.string()
+        nested = seen | {model_cls}
         return pa.struct(
             [
                 pa.field(
                     name,
-                    _python_type_to_arrow(field.annotation, pa),
+                    _python_type_to_arrow(field.annotation, pa, nested),
                     nullable=_is_nullable(field.annotation),
                 )
                 for name, field in model_cls.model_fields.items()
@@ -497,7 +545,7 @@ def _python_type_to_arrow(annotation: Any, pa) -> pa.DataType:
     if isinstance(inner, type) and issubclass(inner, Enum):
         return _enum_arrow_type(inner, pa)
 
-    collection = _collection_arrow_type(origin, inner, pa)
+    collection = _collection_arrow_type(origin, inner, pa, seen)
     if collection is not None:
         return collection
 
@@ -527,7 +575,9 @@ def pydantic_to_arrow_schema(model: ModelSpec) -> pa.Schema:
     present_in: dict[str, int] = {}
     for member in members:
         for name, field in member.model_fields.items():
-            arrow_type = _python_type_to_arrow(field.annotation, pa)
+            arrow_type = _python_type_to_arrow(
+                field.annotation, pa, frozenset({member})
+            )
             nullable = _is_nullable(field.annotation)
             if name in merged:
                 seen_type, seen_nullable = merged[name]
@@ -567,6 +617,43 @@ def _parquet_sink(target: UPath):
     return fh, fh
 
 
+@contextmanager
+def _open_parquet_writer(
+    path: PathLike,
+    *,
+    model: ModelSpec,
+    compression: str | None,
+) -> Iterator[Callable[[list[Row]], int]]:
+    """Open a Parquet writer and yield a batch-writing callback.
+
+    Writes an empty typed row group on exit if no rows were written so the
+    output is always a valid Parquet file with the expected schema.
+    """
+    pa, pq = _require_pyarrow()
+    schema = pydantic_to_arrow_schema(model)
+    target = _as_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    wrote_any = False
+    sink, fh = _parquet_sink(target)
+    try:
+        with pq.ParquetWriter(sink, schema, compression=compression) as writer:
+
+            def write_batch(batch: list[Row]) -> int:
+                nonlocal wrote_any
+                records = [_row_to_arrow_dict(row, model, schema) for row in batch]
+                writer.write_table(pa.Table.from_pylist(records, schema=schema))
+                wrote_any = True
+                return len(records)
+
+            yield write_batch
+            if not wrote_any:
+                # Preserve a valid, empty-but-typed Parquet file.
+                writer.write_table(pa.Table.from_pylist([], schema=schema))
+    finally:
+        if fh is not None:
+            fh.close()
+
+
 def to_parquet(
     rows: Iterable[Row],
     path: PathLike,
@@ -582,29 +669,12 @@ def to_parquet(
 
     Returns the number of rows written.
     """
-    pa, pq = _require_pyarrow()
-    schema = pydantic_to_arrow_schema(model)
-    string_fields = frozenset(f.name for f in schema if pa.types.is_string(f.type))
-    target = _as_path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
     written = 0
-    sink, fh = _parquet_sink(target)
-    try:
-        with pq.ParquetWriter(sink, schema, compression=compression) as writer:
-            for batch in _chunks(rows, batch_size):
-                records = [
-                    _row_to_arrow_dict(row, model, _string_fields=string_fields)
-                    for row in batch
-                ]
-                table = pa.Table.from_pylist(records, schema=schema)
-                writer.write_table(table)
-                written += len(records)
-            if written == 0:
-                # Preserve a valid, empty-but-typed Parquet file.
-                writer.write_table(pa.Table.from_pylist([], schema=schema))
-    finally:
-        if fh is not None:
-            fh.close()
+    with _open_parquet_writer(
+        path, model=model, compression=compression
+    ) as write_batch:
+        for batch in _chunks(rows, batch_size):
+            written += write_batch(batch)
     return written
 
 
@@ -617,28 +687,12 @@ async def to_parquet_async(
     batch_size: int = 1000,
 ) -> int:
     """Async variant of :func:`to_parquet`."""
-    pa, pq = _require_pyarrow()
-    schema = pydantic_to_arrow_schema(model)
-    string_fields = frozenset(f.name for f in schema if pa.types.is_string(f.type))
-    target = _as_path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
     written = 0
-    sink, fh = _parquet_sink(target)
-    try:
-        with pq.ParquetWriter(sink, schema, compression=compression) as writer:
-            async for batch in _achunks(rows, batch_size):
-                records = [
-                    _row_to_arrow_dict(row, model, _string_fields=string_fields)
-                    for row in batch
-                ]
-                table = pa.Table.from_pylist(records, schema=schema)
-                writer.write_table(table)
-                written += len(records)
-            if written == 0:
-                writer.write_table(pa.Table.from_pylist([], schema=schema))
-    finally:
-        if fh is not None:
-            fh.close()
+    with _open_parquet_writer(
+        path, model=model, compression=compression
+    ) as write_batch:
+        async for batch in _achunks(rows, batch_size):
+            written += write_batch(batch)
     return written
 
 

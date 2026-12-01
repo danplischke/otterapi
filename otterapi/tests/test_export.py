@@ -45,6 +45,20 @@ class User(BaseModel):
     tags: list[str] = []
 
 
+class TreeNode(BaseModel):
+    name: str
+    children: list[TreeNode] = []
+    owner: TreeOwner | None = None
+
+
+class TreeOwner(BaseModel):
+    name: str
+    root: TreeNode | None = None
+
+
+TreeNode.model_rebuild()
+
+
 def _sample_users(n: int = 3) -> list[User]:
     return [
         User(
@@ -321,6 +335,40 @@ class TestParquetTypeHandlingRegression:
         table = pq.read_table(path)
         assert table.num_rows == 2
         assert str(table.schema.field('value').type) == 'string'
+
+    def test_recursive_model_falls_back_to_json(self, exported_runtime, tmp_path):
+        """A model that (transitively) contains itself must not recurse forever.
+
+        The schema expands the model once; each recursive occurrence becomes a
+        JSON string column.
+        """
+        pytest.importorskip('pyarrow')
+        pq = pytest.importorskip('pyarrow.parquet')
+
+        schema = exported_runtime.pydantic_to_arrow_schema(TreeNode)
+        assert str(schema.field('children').type) == 'list<item: string>'
+        assert str(schema.field('owner').type) == (
+            'struct<name: string not null, root: string>'
+        )
+
+        grandchild = TreeNode(name='c')
+        rows = [
+            TreeNode(
+                name='a',
+                children=[TreeNode(name='b', children=[grandchild])],
+                owner=TreeOwner(name='o', root=TreeNode(name='r')),
+            )
+        ]
+        path = tmp_path / 'tree.parquet'
+        exported_runtime.to_parquet(rows, path, model=TreeNode)
+        row = pq.read_table(path).to_pylist()[0]
+        assert json.loads(row['children'][0]) == {
+            'name': 'b',
+            'children': [{'name': 'c', 'children': [], 'owner': None}],
+            'owner': None,
+        }
+        assert row['owner']['name'] == 'o'
+        assert json.loads(row['owner']['root'])['name'] == 'r'
 
 
 class TestCsvWriter:

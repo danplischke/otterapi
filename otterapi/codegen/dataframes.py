@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 from upath import UPath
 
-from otterapi.codegen.ast_utils import strip_optional
+from otterapi.codegen.ast_utils import list_item_type
 
 if TYPE_CHECKING:
     from otterapi.codegen.types import Endpoint, Type
@@ -22,10 +22,7 @@ if TYPE_CHECKING:
 __all__ = [
     'generate_dataframe_module',
     'DataFrameMethodConfig',
-    'get_dataframe_imports',
-    'get_dataframe_type_checking_imports',
     'get_dataframe_config_for_endpoint',
-    'get_dataframe_config_from_parts',
     'endpoint_returns_list',
     'response_type_returns_list',
     'annotation_ast_returns_list',
@@ -37,29 +34,6 @@ def generate_dataframe_module(output_dir: Path | UPath) -> Path | UPath:
     from otterapi.codegen._features import DataFrameFeature
 
     return DataFrameFeature().write(output_dir)
-
-
-def get_dataframe_imports() -> dict[str, set[str]]:
-    """Get the imports needed for DataFrame method generation.
-
-    Returns:
-        A dictionary mapping module names to sets of imported names.
-    """
-    return {
-        'typing': {'TYPE_CHECKING'},
-    }
-
-
-def get_dataframe_type_checking_imports() -> list[str]:
-    """Get the TYPE_CHECKING imports for pandas and polars.
-
-    Returns:
-        List of import statements to include inside TYPE_CHECKING block.
-    """
-    return [
-        'import pandas as pd',
-        'import polars as pl',
-    ]
 
 
 # =============================================================================
@@ -95,20 +69,7 @@ def annotation_ast_returns_list(annotation_ast: 'ast.expr | None') -> bool:
         yields a list when it is present, and classifying it as non-list would
         silently drop the endpoint's DataFrame and export variants.
     """
-    # Kept in step with _extract_list_item_type: if this says "list" but the
-    # item-type extraction disagrees, the endpoint gets an export wrapper with
-    # no model to hand it.
-    if annotation_ast is None:
-        return False
-    annotation_ast = strip_optional(annotation_ast)
-
-    if isinstance(annotation_ast, ast.Subscript):
-        if isinstance(annotation_ast.value, ast.Name) and (
-            annotation_ast.value.id == 'list'
-        ):
-            return True
-
-    return False
+    return list_item_type(annotation_ast) is not None
 
 
 def endpoint_returns_list(
@@ -206,41 +167,6 @@ def get_dataframe_config_for_endpoint(
     endpoint_name = endpoint.config_name
 
     # Use the config method to determine what to generate
-    gen_pandas, gen_polars, path = dataframe_config.should_generate_for_endpoint(
-        endpoint_name=endpoint_name,
-        returns_list=returns_list,
-    )
-
-    return DataFrameMethodConfig(
-        generate_pandas=gen_pandas,
-        generate_polars=gen_polars,
-        path=path,
-    )
-
-
-def get_dataframe_config_from_parts(
-    endpoint_name: str,
-    response_type: 'Type | None',
-    dataframe_config: 'DataFrameConfig',
-) -> DataFrameMethodConfig:
-    """Get DataFrame configuration using individual endpoint parts.
-
-    This variant is useful when you have the endpoint name and response
-    type separately rather than a full Endpoint object.
-
-    Args:
-        endpoint_name: The name of the endpoint function.
-        response_type: The response Type object, or None.
-        dataframe_config: The global DataFrame configuration.
-
-    Returns:
-        DataFrameMethodConfig with generation flags and default path.
-    """
-    if not dataframe_config.enabled:
-        return DataFrameMethodConfig()
-
-    returns_list = response_type_returns_list(response_type)
-
     gen_pandas, gen_polars, path = dataframe_config.should_generate_for_endpoint(
         endpoint_name=endpoint_name,
         returns_list=returns_list,

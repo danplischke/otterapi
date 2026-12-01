@@ -6,23 +6,32 @@ This module provides utilities for:
 - Resolving $ref references and managing schema lookups in OpenAPI documents
 """
 
+import functools
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import httpx2
 import yaml
 from pydantic import TypeAdapter, ValidationError
 
 from otterapi.exceptions import (
+    SchemaError,
     SchemaLoadError,
     SchemaReferenceError,
     SchemaValidationError,
 )
 from otterapi.openapi import UniversalOpenAPI
-from otterapi.openapi.v3_2 import Reference, Schema
+from otterapi.openapi.v3_2 import (
+    Parameter as OpenAPIParameter,
+    Reference,
+    RequestBody as OpenAPIRequestBody,
+    Response as OpenAPIResponse,
+    Schema,
+)
 from otterapi.openapi.v3_2.v3_2 import OpenAPI as OpenAPIv3
 
 logger = logging.getLogger(__name__)
@@ -117,6 +126,7 @@ class SchemaLoader:
         Raises:
             SchemaLoadError: If the schema cannot be loaded from the source.
             SchemaValidationError: If the schema is not valid OpenAPI.
+            SchemaError: If upgrading the schema to OpenAPI 3.2 fails.
         """
         try:
             if self._is_url(source):
@@ -134,9 +144,7 @@ class SchemaLoader:
 
             return self._validate_and_upgrade(content, source)
 
-        except SchemaLoadError:
-            raise
-        except SchemaValidationError:
+        except SchemaError:
             raise
         except Exception as e:
             raise SchemaLoadError(source, cause=e)
@@ -277,17 +285,15 @@ class SchemaLoader:
         current = obj
 
         for part in parts:
-            part = part.replace('~1', '/').replace('~0', '~')
+            part = _unescape_pointer_token(part)
             if isinstance(current, dict):
                 if part not in current:
                     raise ValueError(f'JSON pointer path not found: {pointer}')
                 current = current[part]
             elif isinstance(current, list):
-                try:
-                    index = int(part)
-                    current = current[index]
-                except (ValueError, IndexError):
+                if not _ARRAY_INDEX.fullmatch(part) or int(part) >= len(current):
                     raise ValueError(f'JSON pointer path not found: {pointer}')
+                current = current[int(part)]
             else:
                 raise ValueError(f'JSON pointer path not found: {pointer}')
 
@@ -329,8 +335,14 @@ class SchemaLoader:
 
             return schema
 
+        except SchemaError:
+            raise
+        except ValidationError as e:
+            raise SchemaValidationError(
+                source, errors=self._format_validation_errors(e)
+            ) from e
         except Exception as e:
-            raise SchemaValidationError(source, errors=[str(e)])
+            raise SchemaError(f"Failed to upgrade schema from '{source}': {e}") from e
 
     def _format_validation_errors(
         self, error: ValidationError, limit: int = 15
@@ -365,6 +377,28 @@ class SchemaLoader:
 # =============================================================================
 
 
+def _unescape_pointer_token(token: str) -> str:
+    """Decode a JSON Pointer reference token.
+
+    A URI fragment is percent-decoded first, then RFC 6901 applies
+    (``~1`` is ``/``, ``~0`` is ``~``).
+    """
+    return unquote(token).replace('~1', '/').replace('~0', '~')
+
+
+_ARRAY_INDEX = re.compile(r'(0|[1-9][0-9]*)')
+
+
+@functools.cache
+def _schema_keyword_fields(model: type[Schema]) -> dict[str, str]:
+    """Map each subschema-holding keyword of ``model`` to its attribute name."""
+    return {
+        (field.alias or attr): attr
+        for attr, field in model.model_fields.items()
+        if 'Schema' in str(field.annotation)
+    }
+
+
 class SchemaResolver:
     """Resolves $ref references and manages schema lookups in OpenAPI documents.
 
@@ -385,25 +419,29 @@ class SchemaResolver:
             openapi: The OpenAPI document to resolve references from.
         """
         self.openapi = openapi
-        self._cache: dict[str, tuple[Schema, str | None]] = {}
+        self._cache: dict[str, tuple[Schema | bool, str | None]] = {}
 
     def resolve_reference(
-        self, reference: Reference | Schema
-    ) -> tuple[Schema, str | None]:
+        self, reference: Reference | Schema | bool
+    ) -> tuple[Schema | bool, str | None]:
         """Resolve a $ref reference to its schema and name.
 
-        If the input is already a Schema (not a Reference), it is returned as-is
-        with its title as the name (if available).
+        If the input is already a Schema (or boolean schema), it is returned
+        as-is with its title as the name (if available).  Chained ``$ref``s are
+        followed with cycle detection.
 
         Args:
-            reference: A Reference or Schema object to resolve.
+            reference: A Reference, Schema, or boolean schema to resolve.
 
         Returns:
-            Tuple of (resolved Schema, schema name).
+            Tuple of (resolved Schema or bool, schema name).
 
         Raises:
-            SchemaReferenceError: If the reference cannot be resolved.
+            SchemaReferenceError: If the reference cannot be resolved or forms
+                                  a cycle.
         """
+        if isinstance(reference, bool):
+            return reference, None
         if isinstance(reference, Schema):
             name = (
                 reference.title
@@ -414,19 +452,119 @@ class SchemaResolver:
 
         ref_str = reference.ref
 
-        # Check cache first
         if ref_str in self._cache:
             return self._cache[ref_str]
 
-        # Resolve the reference
-        schema, name = self._resolve_ref_string(ref_str)
+        # Every hop of a ``$ref`` chain is cached, not just the entry, so a
+        # later lookup of any ref on it -- or of a chain that joins it -- is
+        # not walked again.  Nothing is cached until the chain has resolved,
+        # so a cycle raises on every attempt.
+        chain: list[tuple[str, str | None]] = []
+        tail_name: str | None = None
+        current: Reference | Schema | bool = reference
+        while isinstance(current, Reference):
+            ref = current.ref
+            if ref in self._cache:
+                current, tail_name = self._cache[ref]
+                break
+            if any(ref == seen for seen, _ in chain):
+                raise SchemaReferenceError(
+                    ref, f'Circular $ref cycle detected involving {ref!r}'
+                )
+            resolved, name = self._resolve_ref_string(ref)
+            chain.append((ref, name))
+            current = resolved
 
-        # Cache the result
-        self._cache[ref_str] = (schema, name)
+        # Each ref is named after itself, or the first named ref after it.
+        name = tail_name
+        for ref, own_name in reversed(chain):
+            if own_name is not None:
+                name = own_name
+            self._cache[ref] = (current, name)
+        return self._cache[ref_str]
 
-        return schema, name
+    def alias_target(self, ref: str) -> Reference | None:
+        """The ``$ref`` the schema at ``ref`` consists of, if it is a bare alias.
 
-    def _resolve_ref_string(self, ref: str) -> tuple[Schema, str | None]:
+        ``UserAlias: {$ref: '#/components/schemas/User'}`` gives the reference
+        to ``User``; any other schema gives ``None``.
+        """
+        if not ref.startswith('#/'):
+            return None
+        target, _ = self._resolve_local_reference(ref)
+        return target if isinstance(target, Reference) else None
+
+    def resolve_component(
+        self,
+        item_or_ref: Any,
+        section: str,
+    ) -> Any | None:
+        """Resolve a ``#/components/<section>/<name>`` reference with cycle guard.
+
+        Follows chained ``Reference`` objects safely.  Logs a warning and
+        returns ``None`` when a reference has an unsupported format, is
+        missing, or cycles back to a previously visited ref.
+        """
+        prefix = f'#/components/{section}/'
+        seen: set[str] = set()
+        current = item_or_ref
+        while isinstance(current, Reference):
+            ref = current.ref
+            if ref in seen:
+                logger.warning(
+                    'Circular %s reference detected: %s',
+                    section,
+                    ref,
+                )
+                return None
+            seen.add(ref)
+            if not ref.startswith(prefix):
+                logger.warning('Unsupported %s reference format: %s', section, ref)
+                return None
+            name = ref[len(prefix) :]
+            components = self.openapi.components
+            mapping = getattr(components, section, None) if components else None
+            if not mapping or name not in mapping:
+                logger.warning(
+                    "Referenced %s '%s' not found in components.%s",
+                    section,
+                    name,
+                    section,
+                )
+                return None
+            current = mapping[name]
+        return current
+
+    def resolve_parameter(
+        self, param_or_ref: OpenAPIParameter | Reference
+    ) -> OpenAPIParameter | None:
+        """Resolve a parameter or ``#/components/parameters/...`` reference."""
+        return cast(
+            OpenAPIParameter | None,
+            self.resolve_component(param_or_ref, 'parameters'),
+        )
+
+    def resolve_response(
+        self, response_or_ref: OpenAPIResponse | Reference
+    ) -> OpenAPIResponse | None:
+        """Resolve a response or ``#/components/responses/...`` reference."""
+        return cast(
+            OpenAPIResponse | None,
+            self.resolve_component(response_or_ref, 'responses'),
+        )
+
+    def resolve_request_body(
+        self, body_or_ref: OpenAPIRequestBody | Reference
+    ) -> OpenAPIRequestBody | None:
+        """Resolve a request body or ``#/components/requestBodies/...`` reference."""
+        return cast(
+            OpenAPIRequestBody | None,
+            self.resolve_component(body_or_ref, 'requestBodies'),
+        )
+
+    def _resolve_ref_string(
+        self, ref: str
+    ) -> tuple[Schema | Reference | bool, str | None]:
         """Resolve a $ref string to its schema.
 
         Args:
@@ -451,16 +589,20 @@ class SchemaResolver:
                 'Consider inlining the referenced schema.',
             )
 
-        if ref.startswith(('./', '../')):
+        # Anything else that isn't a local fragment points at another file
+        # ('other.yaml#/...', './other.yaml#/...', '../x.json').
+        if not ref.startswith('#'):
             raise SchemaReferenceError(
                 ref,
-                'Relative file references are not yet supported. '
+                'File references are not yet supported. '
                 'Consider using a tool to bundle your OpenAPI spec.',
             )
 
         raise SchemaReferenceError(ref, 'Unknown reference format')
 
-    def _resolve_local_reference(self, ref: str) -> tuple[Schema, str | None]:
+    def _resolve_local_reference(
+        self, ref: str
+    ) -> tuple[Schema | Reference | bool, str | None]:
         """Resolve a local JSON Pointer reference.
 
         Args:
@@ -479,14 +621,23 @@ class SchemaResolver:
 
         path_parts = ref[2:].split('/')
 
-        # Currently only support components/schemas references
         if (
             len(path_parts) >= 3
             and path_parts[0] == 'components'
             and path_parts[1] == 'schemas'
         ):
-            schema_name = path_parts[2]
-            return self._get_component_schema(schema_name, ref)
+            schema_name = _unescape_pointer_token(path_parts[2])
+            schema, name = self._get_component_schema(schema_name, ref)
+            if len(path_parts) == 3:
+                return schema, name
+            return self._walk_schema_pointer(schema, name, path_parts[3:], ref)
+
+        if path_parts[0] == 'definitions':
+            raise SchemaReferenceError(
+                ref,
+                'OpenAPI 3 documents have no root #/definitions (that is Swagger '
+                '2.0); point at #/components/schemas/... instead.',
+            )
 
         # Support components/parameters references
         if (
@@ -515,9 +666,63 @@ class SchemaResolver:
             'Unsupported reference path. Only #/components/schemas/... is currently supported.',
         )
 
+    @staticmethod
+    def _walk_schema_pointer(
+        schema: Schema | Reference | bool,
+        name: str | None,
+        tokens: list[str],
+        ref: str,
+    ) -> tuple[Schema | Reference | bool, str | None]:
+        """Follow the JSON Pointer ``tokens`` from a component schema.
+
+        Each schema keyword (``definitions``, ``properties``, ``allOf``, ...)
+        is followed by the key or index it holds. The result is named after the
+        component plus the keys and indices passed through
+        (``Order/definitions/lineItem`` -> ``OrderLineItem``), so it can't
+        collide with another component's nested schema.
+        """
+        from otterapi.codegen.utils import capitalize
+
+        def fail(reason: str) -> SchemaReferenceError:
+            return SchemaReferenceError(ref, f'Cannot resolve reference: {reason}')
+
+        current: Any = schema
+        name_parts = [name or '']
+        it = iter(_unescape_pointer_token(token) for token in tokens)
+        for keyword in it:
+            if not isinstance(current, Schema):
+                raise fail(f'{keyword!r} is not inside a schema object')
+            field = _schema_keyword_fields(type(current)).get(keyword)
+            if field is None:
+                raise fail(f'{keyword!r} is not a supported schema keyword')
+            current = getattr(current, field)
+            if isinstance(current, dict):
+                key = next(it, None)
+                if key is None or key not in current:
+                    raise fail(f'{keyword!r} has no entry {key!r}')
+                current = current[key]
+                if keyword not in ('definitions', '$defs', 'properties'):
+                    name_parts.append(capitalize(keyword))
+                name_parts.append(capitalize(key))
+            elif isinstance(current, list):
+                index = next(it, None)
+                if (
+                    index is None
+                    or not _ARRAY_INDEX.fullmatch(index)
+                    or int(index) >= len(current)
+                ):
+                    raise fail(f'{keyword!r} has no item {index!r}')
+                current = current[int(index)]
+                name_parts.extend((capitalize(keyword), index))
+            elif current is None:
+                raise fail(f'the schema has no {keyword!r}')
+            else:
+                name_parts.append(capitalize(keyword))
+        return current, SchemaResolver._sanitize_name(''.join(name_parts))
+
     def _get_component_schema(
         self, schema_name: str, ref: str
-    ) -> tuple[Schema, str | None]:
+    ) -> tuple[Schema | Reference | bool, str | None]:
         """Get a schema from the components/schemas section.
 
         Args:
@@ -553,9 +758,9 @@ class SchemaResolver:
                 f"Schema '{schema_name}' not found. Available schemas: {available}",
             )
 
-        return cast(Schema, schemas[schema_name]), self._sanitize_name(schema_name)
+        return schemas[schema_name], self._sanitize_name(schema_name)
 
-    def get_all_schemas(self) -> dict[str, Schema | Reference]:
+    def get_all_schemas(self) -> dict[str, Schema | Reference | bool]:
         """Get all schemas defined in the components/schemas section.
 
         Returns:

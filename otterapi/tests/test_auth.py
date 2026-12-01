@@ -8,14 +8,17 @@ test here generates a client for one scheme type and drives it through an
 
 from __future__ import annotations
 
+import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx2
 import pytest
 
 from otterapi.codegen.auth import collect_auth_schemes
-from otterapi.config import AuthConfig
+from otterapi.codegen.codegen import Codegen
+from otterapi.config import AuthConfig, DocumentConfig
 from otterapi.tests.helpers import generate_package
 
 
@@ -67,7 +70,7 @@ def _send(mod, client):
 
 class TestCollectAuthSchemes:
     def test_no_document_yields_nothing(self):
-        assert collect_auth_schemes(None) == []
+        assert collect_auth_schemes(None, 'X') == []
 
     def test_unsupported_scheme_is_skipped_not_fatal(self, tmp_path: Path):
         """An unknown scheme must not stop the rest of the client generating."""
@@ -84,6 +87,24 @@ class TestCollectAuthSchemes:
         client = mod.Client(key='k')
         assert not hasattr(client, 'weird')
         assert _send(mod, client).headers['X-Key'] == 'k'
+
+    def test_scheme_name_without_ascii_gets_a_fallback_name(self):
+        # Strict validation rejects such component keys, but a lenient or
+        # pre-built document can still carry them.
+        schemes = {
+            '認証': SimpleNamespace(type='apiKey', in_='header', name='X-Key'),
+            '鍵': SimpleNamespace(type='http', scheme='bearer'),
+        }
+        adapter = SimpleNamespace(
+            document=SimpleNamespace(
+                components=SimpleNamespace(securitySchemes=schemes)
+            )
+        )
+        collected = collect_auth_schemes(adapter, env_prefix='API')  # type: ignore[arg-type]
+        assert [(s.python_name, s.env_var) for s in collected] == [
+            ('credential', 'API_CREDENTIAL'),
+            ('credential_2', 'API_CREDENTIAL_2'),
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -118,6 +139,26 @@ class TestApiKeySchemes:
         )
         request = _send(mod, mod.Client(session='abc'))
         assert request.headers['Cookie'] == 'sid=abc'
+
+    def test_cookie_api_key_merges_a_lowercase_default_cookie(self, tmp_path: Path):
+        """Header names are case-insensitive: one ``Cookie`` line, not two."""
+        mod = _generate(
+            tmp_path,
+            _spec({'session': {'type': 'apiKey', 'name': 'sid', 'in': 'cookie'}}),
+            'auth_cookie_merge',
+        )
+        client = mod.Client(session='abc', headers={'cookie': 'theme=dark'})
+        request = _send(mod, client)
+        assert request.headers.get_list('Cookie') == ['theme=dark; sid=abc']
+
+    def test_header_api_key_replaces_a_differently_cased_default(self, tmp_path: Path):
+        mod = _generate(
+            tmp_path,
+            _spec({'api_key': {'type': 'apiKey', 'name': 'X-Key', 'in': 'header'}}),
+            'auth_hdr_case',
+        )
+        client = mod.Client(api_key='secret', headers={'x-key': 'stale'})
+        assert _send(mod, client).headers.get_list('X-Key') == ['secret']
 
     def test_unset_credential_is_not_sent(self, tmp_path: Path):
         mod = _generate(
@@ -183,15 +224,42 @@ class TestAuthConfig:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         mod = _generate(tmp_path, self.SPEC, 'auth_env')
-        monkeypatch.setenv('OTTER_API_KEY', 'from-env')
+        monkeypatch.setenv('AUTH_ENV_API_KEY', 'from-env')
         request = _send(mod, mod.Client())
         assert request.headers['X-Key'] == 'from-env'
+
+    @pytest.mark.parametrize(
+        ('output', 'expected'),
+        [
+            ('./petstore_client', 'PETSTORE_CLIENT'),
+            ('out/my-api', 'MY_API'),
+            # '.' has no final path component, so the client class name is used.
+            ('.', 'PET_STORE_CLIENT'),
+            # A shell variable name cannot start with a digit.
+            ('out/3scale', '_3SCALE'),
+        ],
+    )
+    def test_default_prefix_source(self, output: str, expected: str):
+        config = DocumentConfig(
+            source='api.yaml', output=output, client_class_name='PetStoreClient'
+        )
+        assert Codegen(config)._default_env_prefix() == expected
+
+    def test_default_prefix_is_the_package_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Clients generated side by side must not read each other's variables."""
+        mod = _generate(tmp_path, self.SPEC, 'petstore_client')
+        monkeypatch.setenv('OTTER_API_KEY', 'old-default')
+        monkeypatch.setenv('PETSTORE_CLIENT_API_KEY', 'derived')
+        request = _send(mod, mod.Client())
+        assert request.headers['X-Key'] == 'derived'
 
     def test_explicit_argument_beats_the_environment(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         mod = _generate(tmp_path, self.SPEC, 'auth_env_override')
-        monkeypatch.setenv('OTTER_API_KEY', 'from-env')
+        monkeypatch.setenv('AUTH_ENV_OVERRIDE_API_KEY', 'from-env')
         request = _send(mod, mod.Client(api_key='explicit'))
         assert request.headers['X-Key'] == 'explicit'
 
@@ -241,6 +309,28 @@ def test_before_request_hook_can_override_generated_auth(tmp_path: Path):
     assert request.headers['Authorization'] == 'Bearer refreshed'
 
 
+def test_before_request_docstring_example_replaces_a_lowercase_header(
+    tmp_path: Path,
+):
+    """The documented hook must not send a second Authorization header."""
+    mod = _generate(tmp_path, _spec({}), 'auth_hook_doc')
+    example = textwrap.dedent(
+        mod.Client._before_request.__doc__.split('Example:', 1)[1]
+    )
+    namespace: dict[str, Any] = {'__package__': mod.__name__}
+    exec(example, namespace)
+
+    class Hooked(mod.Client):
+        _before_request = namespace['_before_request']
+
+        def token(self) -> str:
+            return 'fresh'
+
+    client = Hooked(headers={'authorization': 'Bearer default'})
+    request = _send(mod, client)
+    assert request.headers.get_list('Authorization') == ['Bearer fresh']
+
+
 class TestEnvVarNames:
     """``env_vars`` pins the exact environment variable per scheme.
 
@@ -277,7 +367,7 @@ class TestEnvVarNames:
             'auth_envvar_partial',
             auth=AuthConfig(env_vars={'api_key': 'STRIPE_SECRET_KEY'}),
         )
-        monkeypatch.setenv('OTTER_BEARER_AUTH', 'tok')
+        monkeypatch.setenv('AUTH_ENVVAR_PARTIAL_BEARER_AUTH', 'tok')
         assert _send(mod, mod.Client()).headers['Authorization'] == 'Bearer tok'
 
     def test_named_variable_beats_the_prefix(

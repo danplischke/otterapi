@@ -4,7 +4,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any
 from urllib.parse import urlparse
 
 from upath import UPath
@@ -16,7 +16,11 @@ from otterapi.codegen.ast_utils import (
     prune_unused_imports,
     sort_import_blocks,
 )
-from otterapi.exceptions import CodeGenerationError
+from otterapi.exceptions import (
+    CodeGenerationError,
+    OutputError,
+    SchemaReferenceError,
+)
 from otterapi.openapi.v3_2 import OpenAPI, Reference, Schema
 
 __all__ = ('is_url', 'sanitize_identifier', 'to_snake_case')
@@ -88,33 +92,48 @@ def remove_accents(input_str):
 
 
 def sanitize_name_python_keywords(name: str) -> str:
-    if name in keyword.kwlist:
+    if keyword.iskeyword(name):
         return f'{name}_'
     return name
+
+
+def _snake_case_core(name: str) -> str:
+    """Convert ``name`` to ASCII ``lower_snake_case`` without keyword escaping."""
+    if not name:
+        return ''
+    ascii_name = remove_accents(name)
+    # Split camelCase / PascalCase boundaries and acronyms (HTTPResponse -> HTTP_Response)
+    result = re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', ascii_name)
+    result = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1_\2', result)
+    result = result.lower()
+    result = re.sub(r'[^a-z0-9]+', '_', result)
+    return re.sub(r'_+', '_', result).strip('_')
 
 
 def sanitize_parameter_field_name(name: str) -> str:
     """Sanitize parameter or field names to be valid Python identifiers.
 
-    - Replace spaces and hyphens with underscores
-    - Remove other invalid characters
-    - Ensure it doesn't start with a digit
+    - Strip accents and replace spaces/hyphens with underscores
+    - Remove non-ASCII/invalid identifier characters
+    - Ensure it doesn't start with a digit (prefix ``field_``)
+    - Escape Python keywords after normalization
     """
     if not name:
         raise ValueError('Name cannot be empty')
 
-    sanitized = sanitize_name_python_keywords(name)
-    sanitized = re.sub(r'[-\s]+', '_', remove_accents(sanitized))
+    sanitized = re.sub(r'[-\s]+', '_', remove_accents(name))
     # re.ASCII keeps \W equivalent to [^A-Za-z0-9_] (no Unicode letters)
     sanitized = re.sub(r'\W', '', sanitized, flags=re.ASCII)
 
-    if sanitized and sanitized[0].isdigit():
+    if not sanitized:
+        return 'field'
+    if sanitized[0].isdigit():
         sanitized = 'field_' + sanitized
-    return sanitized
+    return sanitize_name_python_keywords(sanitized)
 
 
 def to_snake_case(name: str) -> str:
-    """Convert a camelCase or PascalCase string to snake_case.
+    """Convert a camelCase or PascalCase string to a keyword-safe snake_case identifier.
 
     Args:
         name: The string to convert (e.g., 'getUserById', 'HTTPResponse').
@@ -124,21 +143,7 @@ def to_snake_case(name: str) -> str:
     """
     if not name:
         return name
-
-    # Handle acronyms and consecutive uppercase letters
-    # Insert underscore before uppercase letters that are followed by lowercase
-    # or before uppercase letters that follow lowercase letters
-    result = re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', name)
-    # Handle consecutive uppercase followed by lowercase (e.g., HTTPResponse -> HTTP_Response)
-    result = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1_\2', result)
-    # Convert to lowercase
-    result = result.lower()
-    # Replace any non-alphanumeric characters with underscores
-    result = re.sub(r'[^a-z0-9]+', '_', result)
-    # Remove leading/trailing underscores and collapse multiple underscores
-    result = re.sub(r'_+', '_', result).strip('_')
-
-    return sanitize_name_python_keywords(result)
+    return sanitize_name_python_keywords(_snake_case_core(name))
 
 
 def to_attribute_name(name: str) -> str:
@@ -155,13 +160,34 @@ def to_attribute_name(name: str) -> str:
     return result
 
 
-def sanitize_identifier(name: str) -> str:
+def to_module_name(name: str, *, default: str = 'module') -> str:
+    """Convert ``name`` into a valid lowercase Python module identifier."""
+    sanitized = to_snake_case(name)
+    if not sanitized:
+        return default
+    if sanitized[0].isdigit():
+        sanitized = '_' + sanitized
+    return sanitized
+
+
+def to_env_var_name(name: str, *, default: str = '') -> str:
+    """Convert ``name`` into an ``UPPER_SNAKE_CASE`` environment-variable stem."""
+    cleaned = _snake_case_core(name).upper()
+    return cleaned or default
+
+
+def sanitize_identifier(name: str, *, escape_keywords: bool = True) -> str:
     """Convert a string into a valid Python identifier.
 
     - Replace spaces and hyphens with underscores
     - Remove other invalid characters
     - Ensure it doesn't start with a digit
     - Convert to PascalCase for class names
+    - Escape Python keywords and reserved generated class names
+
+    Pass ``escape_keywords=False`` when the result is only a fragment of the
+    final name (a prefix, or an upper-cased enum member): escaping there would
+    leak a trailing ``_`` into names that can never be keywords.
     """
     if not name:
         return 'UnnamedType'
@@ -185,6 +211,9 @@ def sanitize_identifier(name: str) -> str:
     # If empty after sanitization, return a default
     if not sanitized:
         return 'UnnamedType'
+
+    if escape_keywords:
+        sanitized = sanitize_name_python_keywords(sanitized)
 
     # Avoid clashing with Pydantic/typing names imported into the generated file
     if sanitized in _RESERVED_GENERATED_CLASS_NAMES:
@@ -275,6 +304,10 @@ def format_source(source: str) -> str:
             input=source,
             capture_output=True,
             text=True,
+            # ruff reads and writes UTF-8; the locale default (cp1252 on
+            # Windows) made it reject any non-ASCII source, silently
+            # skipping formatting.
+            encoding='utf-8',
         )
         if result.returncode == 0:
             return _add_blank_lines(result.stdout)
@@ -375,7 +408,8 @@ def write_mod(
         SyntaxError: If the generated code is not valid Python (when validate_code=True).
         CodeGenerationError: If the generated code references names it never
             binds (when validate_code=True).
-        OSError: If the file cannot be written.
+        OutputError: If the file cannot be written (the ``OSError`` is its
+            ``__cause__``).
     """
     # Convert path to string for consistency
     path = UPath(path)
@@ -408,37 +442,69 @@ def write_mod(
     if format_code:
         file_content = format_source(file_content)
 
-    # Write to file
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(str(path), 'w', encoding='utf-8') as f:
-        f.write(file_content)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(str(path), 'w', encoding='utf-8') as f:
+            f.write(file_content)
+    except OSError as e:
+        raise OutputError(str(path), cause=e) from e
+
+
+@dataclass(frozen=True)
+class ModuleWriter:
+    """Configured module writer that binds format, validation, and HTTP-library options."""
+
+    format_code: bool = True
+    validate_code: bool = True
+    prune_imports: bool = True
+    http_module: str = HTTP_MODULE
+
+    def write(
+        self,
+        body: list[ast.stmt],
+        path: UPath | Path | str,
+        *,
+        prune_imports: bool | None = None,
+    ) -> None:
+        """Write an AST module body to ``path`` using the bound options."""
+        write_mod(
+            body,
+            path,
+            format_code=self.format_code,
+            validate_code=self.validate_code,
+            prune_imports=(
+                self.prune_imports if prune_imports is None else prune_imports
+            ),
+            http_module=self.http_module,
+        )
 
 
 @dataclass
 class OpenAPIProcessor:
     openapi: OpenAPI | None = None
 
+    def _schema_resolver(self) -> Any:
+        from otterapi.codegen.schema import SchemaResolver
+
+        if self.openapi is None:
+            raise SchemaReferenceError('#', 'OpenAPI document is not loaded')
+        cached = getattr(self, '_cached_resolver', None)
+        if cached is not None and cached.openapi is self.openapi:
+            return cached
+        resolver = SchemaResolver(self.openapi)
+        self._cached_resolver = resolver
+        return resolver
+
     def _resolve_reference(
-        self, reference: Reference | Schema
-    ) -> tuple[Schema, str | None]:
-        if isinstance(reference, Reference):
-            if not reference.ref.startswith('#/components/schemas/'):
-                raise ValueError(f'Unsupported reference format: {reference.ref}')
-
-            schema_name = reference.ref.split('/')[-1]
-            components = self.openapi.components if self.openapi else None
-            schemas = components.schemas if components else None
-
-            if schemas is None or schema_name not in schemas:
-                raise ValueError(
-                    f"Referenced schema '{schema_name}' not found in components.schemas"
-                )
-
-            # components.schemas is dict[str, Schema | Reference]; a chained
-            # $ref is out of scope for this resolver, which resolves one hop.
-            return cast('Schema', schemas[schema_name]), sanitize_identifier(
-                schema_name
+        self, reference: Reference | Schema | bool
+    ) -> tuple[Schema | bool, str | None]:
+        if isinstance(reference, bool):
+            return reference, None
+        if isinstance(reference, Schema):
+            name = (
+                reference.title
+                if hasattr(reference, 'title') and reference.title
+                else None
             )
-        return reference, sanitize_identifier(reference.title) if hasattr(
-            reference, 'title'
-        ) and reference.title else None
+            return reference, sanitize_identifier(name) if name else None
+        return self._schema_resolver().resolve_reference(reference)

@@ -243,3 +243,59 @@ class TestTagShapes:
         pkg = _generate(tmp_path, 'du_prim', spec, export=EXPORT)
         assert hasattr(pkg.endpoints, 'list_animals_export')
         assert not hasattr(pkg.endpoints, 'list_names_export')
+
+
+CONST_SPEC = {
+    'openapi': '3.1.0',
+    'info': {'title': 'const tags', 'version': '1.0.0'},
+    'paths': {
+        '/animals': {
+            'get': {
+                'operationId': 'listAnimals',
+                'responses': {
+                    '200': {
+                        'description': 'ok',
+                        'content': {
+                            'application/json': {
+                                'schema': {
+                                    'type': 'array',
+                                    'items': {
+                                        'oneOf': [
+                                            {'$ref': '#/components/schemas/Dog'},
+                                            {'$ref': '#/components/schemas/Cat'},
+                                        ],
+                                        'discriminator': {'propertyName': 'kind'},
+                                    },
+                                }
+                            }
+                        },
+                    }
+                },
+            }
+        }
+    },
+    'components': {
+        'schemas': {
+            'Dog': {
+                'type': 'object',
+                'required': ['kind'],
+                'properties': {'kind': {'const': 'dog'}, 'bark': {'type': 'string'}},
+            },
+            'Cat': {
+                'type': 'object',
+                'required': ['kind'],
+                'properties': {'kind': {'const': 'cat'}, 'meow': {'type': 'string'}},
+            },
+        }
+    },
+}
+
+
+def test_const_tags_make_a_discriminated_union(tmp_path):
+    """3.1 variants that pin the tag with ``const`` dispatch like enum tags."""
+    pkg = _generate(tmp_path, 'du_const', CONST_SPEC)
+    source = (tmp_path / 'du_const' / 'endpoints.py').read_text()
+    assert "discriminator='kind'" in source
+    with _http() as http:
+        animals = pkg.endpoints.list_animals(client=pkg.client.Client(http_client=http))
+    assert [type(a).__name__ for a in animals] == ['Dog', 'Cat']

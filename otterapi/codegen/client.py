@@ -21,6 +21,7 @@ from otterapi.codegen.ast_utils import (
     _name,
     _subscript,
     _union_expr,
+    merge_imports,
 )
 from otterapi.codegen.auth import (
     AuthScheme,
@@ -28,10 +29,92 @@ from otterapi.codegen.auth import (
     build_auth_init_args,
     build_auth_init_body,
 )
-from otterapi.codegen.utils import EXPORTED_ERROR_NAMES
+from otterapi.codegen.utils import to_env_var_name
 
-# Prefix used when building `f'HTTP {status_code} ...'` error messages in generated code
-_HTTP_ERROR_PREFIX = 'HTTP '
+_BASE_API_ERROR_SOURCE = '''\
+class BaseAPIError(Exception):
+    """Exception raised when an API request fails with an error response.
+
+    This exception provides detailed error information from the API response,
+    including the HTTP status code, error message, and full response body.
+
+    Attributes:
+        status_code: The HTTP status code of the response.
+        response: The httpx2 Response object.
+        detail: Parsed error detail from the response body (if available).
+        body: Raw response body text.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int,
+        response: Response,
+        detail: Any | None = None,
+        body: str = '',
+    ) -> None:
+        self.status_code = status_code
+        self.response = response
+        self.detail = detail
+        self.body = body
+        super().__init__(message)
+
+    @classmethod
+    def from_response(cls, response: Response) -> 'BaseAPIError':
+        status_code = response.status_code
+        body = response.text
+        detail = None
+        try:
+            json_body = response.json()
+            if isinstance(json_body, dict):
+                detail = json_body.get('detail', json_body)
+            else:
+                detail = json_body
+        except ValueError:
+            detail = body if body else None
+        message = f'HTTP {status_code} Error'
+        if detail:
+            if isinstance(detail, list):
+                error_msgs = []
+                for err in detail:
+                    if isinstance(err, dict):
+                        loc = err.get('loc', [])
+                        msg = err.get('msg', str(err))
+                        loc_str = (
+                            ' -> '.join([str(x) for x in loc]) if loc else 'unknown'
+                        )
+                        error_msgs.append(f'  - {loc_str}: {msg}')
+                    else:
+                        error_msgs.append(f'  - {err}')
+                if error_msgs:
+                    message = (
+                        f'HTTP {status_code} Validation Error:\\n'
+                        + '\\n'.join(error_msgs)
+                    )
+            else:
+                message = f'HTTP {status_code} Error: {detail}'
+        error_cls = _resolve_error_class(status_code, cls)
+        return error_cls(
+            message,
+            status_code=status_code,
+            response=response,
+            detail=detail,
+            body=body,
+        )
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # The default reduce re-calls ``__init__`` with ``self.args`` only,
+        # which the keyword-only arguments reject; rebuild without ``__init__``
+        # and restore the attributes from ``__dict__`` instead.
+        return (type(self).__new__, (type(self), *self.args), self.__dict__)
+
+    def __str__(self) -> str:
+        return self.args[0]
+
+    def __repr__(self) -> str:
+        return f'BaseAPIError(status_code={self.status_code}, detail={self.detail!r})'
+'''
 
 
 def generate_api_error_class() -> ast.ClassDef:
@@ -43,454 +126,9 @@ def generate_api_error_class() -> ast.ClassDef:
     Returns:
         AST ClassDef for the BaseAPIError class.
     """
-    # Build __init__ method
-    init_body = [
-        # self.status_code = status_code
-        _assign(_attr('self', 'status_code'), _name('status_code')),
-        # self.response = response
-        _assign(_attr('self', 'response'), _name('response')),
-        # self.detail = detail
-        _assign(_attr('self', 'detail'), _name('detail')),
-        # self.body = body
-        _assign(_attr('self', 'body'), _name('body')),
-        # super().__init__(message)
-        ast.Expr(
-            value=_call(
-                _attr(_call(_name('super')), '__init__'),
-                args=[_name('message')],
-            )
-        ),
-    ]
-
-    init_method = _function_def(
-        name='__init__',
-        args=ast.arguments(
-            posonlyargs=[],
-            args=[
-                _argument('self'),
-                _argument('message', _name('str')),
-            ],
-            kwonlyargs=[
-                _argument('status_code', _name('int')),
-                _argument('response', _name('Response')),
-                _argument(
-                    'detail', _union_expr([_name('Any'), ast.Constant(value=None)])
-                ),
-                _argument('body', _name('str')),
-            ],
-            kw_defaults=[
-                None,  # status_code - required, no default
-                None,  # response - required, no default
-                ast.Constant(value=None),  # detail - default None
-                ast.Constant(value=''),  # body - default ''
-            ],
-            kwarg=None,
-            defaults=[],
-        ),
-        body=init_body,
-        returns=ast.Constant(value=None),
-    )
-
-    # Build from_response classmethod
-    from_response_body = [
-        # status_code = response.status_code
-        _assign(_name('status_code'), _attr('response', 'status_code')),
-        # body = response.text
-        _assign(_name('body'), _attr('response', 'text')),
-        # detail = None
-        _assign(_name('detail'), ast.Constant(value=None)),
-        # try: ... except: ...
-        ast.Try(
-            body=[
-                # json_body = response.json()
-                _assign(_name('json_body'), _call(_attr('response', 'json'))),
-                # if isinstance(json_body, dict):
-                ast.If(
-                    test=_call(
-                        _name('isinstance'), args=[_name('json_body'), _name('dict')]
-                    ),
-                    body=[
-                        # detail = json_body.get('detail', json_body)
-                        _assign(
-                            _name('detail'),
-                            _call(
-                                _attr('json_body', 'get'),
-                                args=[ast.Constant(value='detail'), _name('json_body')],
-                            ),
-                        ),
-                    ],
-                    orelse=[
-                        # detail = json_body
-                        _assign(_name('detail'), _name('json_body')),
-                    ],
-                ),
-            ],
-            handlers=[
-                # ``Response.json()`` raises ``json.JSONDecodeError`` (a
-                # ``ValueError`` subclass) for malformed bodies and
-                # ``UnicodeDecodeError`` (also a ``ValueError``) for undecodable
-                # ones.  Catching ``ValueError`` covers both without swallowing
-                # unrelated failures (flake8-bugbear's BLE001).
-                ast.ExceptHandler(
-                    type=_name('ValueError'),
-                    name=None,
-                    body=[
-                        # detail = body if body else None
-                        _assign(
-                            _name('detail'),
-                            ast.IfExp(
-                                test=_name('body'),
-                                body=_name('body'),
-                                orelse=ast.Constant(value=None),
-                            ),
-                        ),
-                    ],
-                ),
-            ],
-            orelse=[],
-            finalbody=[],
-        ),
-        # message = f'HTTP {status_code} Error'
-        _assign(
-            _name('message'),
-            ast.JoinedStr(
-                values=[
-                    ast.Constant(value=_HTTP_ERROR_PREFIX),
-                    ast.FormattedValue(value=_name('status_code'), conversion=-1),
-                    ast.Constant(value=' Error'),
-                ]
-            ),
-        ),
-        # if detail:
-        ast.If(
-            test=_name('detail'),
-            body=[
-                # if isinstance(detail, list):
-                ast.If(
-                    test=_call(
-                        _name('isinstance'), args=[_name('detail'), _name('list')]
-                    ),
-                    body=[
-                        # error_msgs = []
-                        _assign(_name('error_msgs'), ast.List(elts=[], ctx=ast.Load())),
-                        # for err in detail:
-                        ast.For(
-                            target=ast.Name(id='err', ctx=ast.Store()),
-                            iter=_name('detail'),
-                            body=[
-                                ast.If(
-                                    test=_call(
-                                        _name('isinstance'),
-                                        args=[_name('err'), _name('dict')],
-                                    ),
-                                    body=[
-                                        _assign(
-                                            _name('loc'),
-                                            _call(
-                                                _attr('err', 'get'),
-                                                args=[
-                                                    ast.Constant(value='loc'),
-                                                    ast.List(elts=[], ctx=ast.Load()),
-                                                ],
-                                            ),
-                                        ),
-                                        _assign(
-                                            _name('msg'),
-                                            _call(
-                                                _attr('err', 'get'),
-                                                args=[
-                                                    ast.Constant(value='msg'),
-                                                    _call(
-                                                        _name('str'),
-                                                        args=[_name('err')],
-                                                    ),
-                                                ],
-                                            ),
-                                        ),
-                                        _assign(
-                                            _name('loc_str'),
-                                            ast.IfExp(
-                                                test=_name('loc'),
-                                                body=_call(
-                                                    _attr(
-                                                        ast.Constant(value=' -> '),
-                                                        'join',
-                                                    ),
-                                                    args=[
-                                                        # A list comprehension, not
-                                                        # a generator: ``ast.unparse``
-                                                        # parenthesizes a lone
-                                                        # generator argument, which
-                                                        # users' linters flag as
-                                                        # UP034 in their tree.
-                                                        ast.ListComp(
-                                                            elt=_call(
-                                                                _name('str'),
-                                                                args=[_name('x')],
-                                                            ),
-                                                            generators=[
-                                                                ast.comprehension(
-                                                                    target=ast.Name(
-                                                                        id='x',
-                                                                        ctx=ast.Store(),
-                                                                    ),
-                                                                    iter=_name('loc'),
-                                                                    ifs=[],
-                                                                    is_async=0,
-                                                                )
-                                                            ],
-                                                        )
-                                                    ],
-                                                ),
-                                                orelse=ast.Constant(value='unknown'),
-                                            ),
-                                        ),
-                                        ast.Expr(
-                                            value=_call(
-                                                _attr('error_msgs', 'append'),
-                                                args=[
-                                                    ast.JoinedStr(
-                                                        values=[
-                                                            ast.Constant(value='  - '),
-                                                            ast.FormattedValue(
-                                                                value=_name('loc_str'),
-                                                                conversion=-1,
-                                                            ),
-                                                            ast.Constant(value=': '),
-                                                            ast.FormattedValue(
-                                                                value=_name('msg'),
-                                                                conversion=-1,
-                                                            ),
-                                                        ]
-                                                    )
-                                                ],
-                                            )
-                                        ),
-                                    ],
-                                    orelse=[
-                                        ast.Expr(
-                                            value=_call(
-                                                _attr('error_msgs', 'append'),
-                                                args=[
-                                                    ast.JoinedStr(
-                                                        values=[
-                                                            ast.Constant(value='  - '),
-                                                            ast.FormattedValue(
-                                                                value=_name('err'),
-                                                                conversion=-1,
-                                                            ),
-                                                        ]
-                                                    )
-                                                ],
-                                            )
-                                        ),
-                                    ],
-                                ),
-                            ],
-                            orelse=[],
-                        ),
-                        # if error_msgs:
-                        ast.If(
-                            test=_name('error_msgs'),
-                            body=[
-                                _assign(
-                                    _name('message'),
-                                    ast.BinOp(
-                                        left=ast.JoinedStr(
-                                            values=[
-                                                ast.Constant(value=_HTTP_ERROR_PREFIX),
-                                                ast.FormattedValue(
-                                                    value=_name('status_code'),
-                                                    conversion=-1,
-                                                ),
-                                                ast.Constant(
-                                                    value=' Validation Error:\n'
-                                                ),
-                                            ]
-                                        ),
-                                        op=ast.Add(),
-                                        right=_call(
-                                            _attr(ast.Constant(value='\n'), 'join'),
-                                            args=[_name('error_msgs')],
-                                        ),
-                                    ),
-                                ),
-                            ],
-                            orelse=[],
-                        ),
-                    ],
-                    orelse=[
-                        # elif isinstance(detail, str):
-                        ast.If(
-                            test=_call(
-                                _name('isinstance'),
-                                args=[_name('detail'), _name('str')],
-                            ),
-                            body=[
-                                _assign(
-                                    _name('message'),
-                                    ast.JoinedStr(
-                                        values=[
-                                            ast.Constant(value=_HTTP_ERROR_PREFIX),
-                                            ast.FormattedValue(
-                                                value=_name('status_code'),
-                                                conversion=-1,
-                                            ),
-                                            ast.Constant(value=' Error: '),
-                                            ast.FormattedValue(
-                                                value=_name('detail'), conversion=-1
-                                            ),
-                                        ]
-                                    ),
-                                ),
-                            ],
-                            orelse=[
-                                _assign(
-                                    _name('message'),
-                                    ast.JoinedStr(
-                                        values=[
-                                            ast.Constant(value=_HTTP_ERROR_PREFIX),
-                                            ast.FormattedValue(
-                                                value=_name('status_code'),
-                                                conversion=-1,
-                                            ),
-                                            ast.Constant(value=' Error: '),
-                                            ast.FormattedValue(
-                                                value=_name('detail'), conversion=-1
-                                            ),
-                                        ]
-                                    ),
-                                ),
-                            ],
-                        ),
-                    ],
-                ),
-            ],
-            orelse=[],
-        ),
-        # error_cls = _resolve_error_class(status_code, cls)  -- pick the most
-        # specific exception subclass registered for this status code,
-        # falling through to ClientError / ServerError tier and finally
-        # to ``cls`` itself when the status is unrecognised.  A separate name
-        # is used rather than rebinding ``cls`` (pylint's PLW0642).
-        _assign(
-            _name('error_cls'),
-            _call(
-                _name('_resolve_error_class'),
-                args=[_name('status_code'), _name('cls')],
-            ),
-        ),
-        # return error_cls(message, status_code=status_code, response=response, detail=detail, body=body)
-        ast.Return(
-            value=_call(
-                _name('error_cls'),
-                args=[_name('message')],
-                keywords=[
-                    ast.keyword(arg='status_code', value=_name('status_code')),
-                    ast.keyword(arg='response', value=_name('response')),
-                    ast.keyword(arg='detail', value=_name('detail')),
-                    ast.keyword(arg='body', value=_name('body')),
-                ],
-            )
-        ),
-    ]
-
-    from_response_method = _function_def(
-        name='from_response',
-        args=ast.arguments(
-            posonlyargs=[],
-            args=[
-                _argument('cls'),
-                _argument('response', _name('Response')),
-            ],
-            kwonlyargs=[],
-            kw_defaults=[],
-            kwarg=None,
-            defaults=[],
-        ),
-        body=from_response_body,
-        decorator_list=[_name('classmethod')],
-        returns=ast.Constant(value='BaseAPIError'),
-    )
-
-    # Build __str__ method
-    str_method = _function_def(
-        name='__str__',
-        args=ast.arguments(
-            posonlyargs=[],
-            args=[_argument('self')],
-            kwonlyargs=[],
-            kw_defaults=[],
-            kwarg=None,
-            defaults=[],
-        ),
-        body=[
-            ast.Return(
-                value=ast.Subscript(
-                    value=_attr('self', 'args'),
-                    slice=ast.Constant(value=0),
-                    ctx=ast.Load(),
-                )
-            ),
-        ],
-        returns=_name('str'),
-    )
-
-    # Build __repr__ method
-    repr_method = _function_def(
-        name='__repr__',
-        args=ast.arguments(
-            posonlyargs=[],
-            args=[_argument('self')],
-            kwonlyargs=[],
-            kw_defaults=[],
-            kwarg=None,
-            defaults=[],
-        ),
-        body=[
-            ast.Return(
-                value=ast.JoinedStr(
-                    values=[
-                        ast.Constant(value='BaseAPIError(status_code='),
-                        ast.FormattedValue(
-                            value=_attr('self', 'status_code'), conversion=-1
-                        ),
-                        ast.Constant(value=', detail='),
-                        ast.FormattedValue(
-                            value=_attr('self', 'detail'), conversion=114
-                        ),  # 114 = 'r' for repr
-                        ast.Constant(value=')'),
-                    ]
-                )
-            ),
-        ],
-        returns=_name('str'),
-    )
-
-    # Build class docstring
-    docstring = ast.Expr(
-        value=ast.Constant(
-            value="""Exception raised when an API request fails with an error response.
-
-This exception provides detailed error information from the API response,
-including the HTTP status code, error message, and full response body.
-
-Attributes:
-    status_code: The HTTP status code of the response.
-    response: The httpx2 Response object.
-    detail: Parsed error detail from the response body (if available).
-    body: Raw response body text.
-"""
-        )
-    )
-
-    class_def = _class_def(
-        name='BaseAPIError',
-        bases=[_name('Exception')],
-        body=[docstring, init_method, from_response_method, str_method, repr_method],
-    )
-
-    return class_def
+    node = ast.parse(_BASE_API_ERROR_SOURCE).body[0]
+    assert isinstance(node, ast.ClassDef)
+    return node
 
 
 # Per-status-code exception hierarchy emitted alongside ``BaseAPIError`` so
@@ -582,11 +220,6 @@ def _resolve_error_class(status_code: int, default: type[BaseAPIError]) -> type[
 '''
 
 
-def _exported_error_names() -> list[str]:
-    """Names of every emitted error class for ``__all__`` re-export."""
-    return list(EXPORTED_ERROR_NAMES)
-
-
 def generate_api_error_hierarchy() -> list[ast.stmt]:
     """Emit ``BaseAPIError`` plus the per-status-code subclass hierarchy.
 
@@ -659,7 +292,12 @@ def generate_base_client_class(
             'pydantic': {'TypeAdapter'},
             '._retry': {'_backoff_sleep', '_backoff_sleep_async'},
             '._logging': {'log_request', 'log_response'},
-            '._serialization': {'serialize_headers', 'serialize_query_params'},
+            '._serialization': {
+                'attach_cookies',
+                'serialize_cookies',
+                'serialize_headers',
+                'serialize_query_params',
+            },
         }
     else:
         imports = {
@@ -669,7 +307,12 @@ def generate_base_client_class(
             'pydantic': {'TypeAdapter', 'RootModel'},
             '._retry': {'_backoff_sleep', '_backoff_sleep_async'},
             '._logging': {'log_request', 'log_response'},
-            '._serialization': {'serialize_headers', 'serialize_query_params'},
+            '._serialization': {
+                'attach_cookies',
+                'serialize_cookies',
+                'serialize_headers',
+                'serialize_query_params',
+            },
         }
 
     # Build __init__ method
@@ -678,8 +321,8 @@ def generate_base_client_class(
     # Build _apply_auth method (None when the document declares no schemes)
     apply_auth_method, auth_imports = build_apply_auth_method(auth_schemes)
     _, auth_init_imports = build_auth_init_body(auth_schemes)
-    _merge_imports(imports, auth_imports)
-    _merge_imports(imports, auth_init_imports)
+    merge_imports(imports, auth_imports)
+    merge_imports(imports, auth_init_imports)
 
     # Build lifecycle methods
     lifecycle_methods = _build_lifecycle_methods()
@@ -1123,9 +766,11 @@ def _build_before_request_method() -> ast.FunctionDef:
         including retries.
 
         The ``request`` mapping holds the keyword arguments passed to
-        ``httpx2.Client.request`` / ``httpx2.AsyncClient.request``:
+        ``httpx2.Client.build_request`` / ``httpx2.AsyncClient.build_request``:
         ``method``, ``url``, ``params``, ``headers``, ``json``, ``data``,
-        ``files``, ``content`` and ``timeout``.
+        ``files``, ``content`` and ``timeout``, plus ``cookies`` (the
+        operation's cookie parameters, appended to the ``Cookie`` header after
+        the client's cookie jar).
 
         Mutate ``request`` in place and/or return the mapping to use. Returning
         ``None`` keeps the (possibly mutated) original. To override the HTTP
@@ -1138,9 +783,15 @@ def _build_before_request_method() -> ast.FunctionDef:
         Returns:
             The request mapping to send (or None to use the original).
 
+        Set headers with ``set_header`` rather than ``request['headers'][name]``:
+        it replaces the header under whatever case it is already spelt in, so a
+        default ``authorization`` header is not sent alongside the new one.
+
         Example:
+            from ._serialization import set_header
+
             def _before_request(self, request):
-                request['headers']['Authorization'] = f'Bearer {self.token()}'
+                set_header(request['headers'], 'Authorization', f'Bearer {self.token()}')
                 return request
         """
 
@@ -1188,8 +839,9 @@ def _build_async_before_request_method() -> ast.AsyncFunctionDef:
         client itself, reassign ``self._async_client`` here.
 
         The ``request`` mapping holds the keyword arguments passed to
-        ``httpx2.AsyncClient.request``: ``method``, ``url``, ``params``,
-        ``headers``, ``json``, ``data``, ``files``, ``content`` and ``timeout``.
+        ``httpx2.AsyncClient.build_request``: ``method``, ``url``, ``params``,
+        ``headers``, ``json``, ``data``, ``files``, ``content`` and ``timeout``,
+        plus ``cookies`` (the operation's cookie parameters).
 
         Mutate ``request`` in place and/or return the mapping to use. Returning
         ``None`` keeps the (possibly mutated) original.
@@ -1201,9 +853,11 @@ def _build_async_before_request_method() -> ast.AsyncFunctionDef:
             The request mapping to send (or None to use the original).
 
         Example:
+            from ._serialization import set_header
+
             async def _async_before_request(self, request):
                 token = await self.refresh_token()
-                request['headers']['Authorization'] = f'Bearer {token}'
+                set_header(request['headers'], 'Authorization', f'Bearer {token}')
                 return request
         """
 
@@ -1330,6 +984,35 @@ def _build_parse_response_method(
         )
 
 
+def _request_method_args() -> ast.arguments:
+    """Shared ``(self, method, path, *, params, headers, cookies, ...)`` signature."""
+    kwonlyargs = [
+        _argument('params', _union_expr([_name('dict'), ast.Constant(value=None)])),
+        _argument('headers', _union_expr([_name('dict'), ast.Constant(value=None)])),
+        _argument('cookies', _union_expr([_name('dict'), ast.Constant(value=None)])),
+        _argument('json', _union_expr([_name('Any'), ast.Constant(value=None)])),
+        _argument('data', _union_expr([_name('Any'), ast.Constant(value=None)])),
+        _argument('files', _union_expr([_name('Any'), ast.Constant(value=None)])),
+        _argument('content', _union_expr([_name('Any'), ast.Constant(value=None)])),
+        _argument('timeout', _union_expr([_name('float'), ast.Constant(value=None)])),
+        _argument(
+            'param_styles', _union_expr([_name('dict'), ast.Constant(value=None)])
+        ),
+    ]
+    return ast.arguments(
+        posonlyargs=[],
+        args=[
+            _argument('self'),
+            _argument('method', _name('str')),
+            _argument('path', _name('str')),
+        ],
+        kwonlyargs=kwonlyargs,
+        kw_defaults=[ast.Constant(value=None) for _ in kwonlyargs],
+        kwarg=None,
+        defaults=[],
+    )
+
+
 def _build_request_json_method(
     is_async: bool,
 ) -> ast.FunctionDef | ast.AsyncFunctionDef:
@@ -1339,57 +1022,14 @@ def _build_request_json_method(
     """
     method_name = '_request_json_async' if is_async else '_request_json'
     request_method = '_request_async' if is_async else '_request'
-
-    args = ast.arguments(
-        posonlyargs=[],
-        args=[
-            _argument('self'),
-            _argument('method', _name('str')),
-            _argument('path', _name('str')),
-        ],
-        kwonlyargs=[
-            _argument('params', _union_expr([_name('dict'), ast.Constant(value=None)])),
-            _argument(
-                'headers', _union_expr([_name('dict'), ast.Constant(value=None)])
-            ),
-            _argument('json', _union_expr([_name('Any'), ast.Constant(value=None)])),
-            _argument('data', _union_expr([_name('Any'), ast.Constant(value=None)])),
-            _argument('files', _union_expr([_name('Any'), ast.Constant(value=None)])),
-            _argument('content', _union_expr([_name('Any'), ast.Constant(value=None)])),
-            _argument(
-                'timeout', _union_expr([_name('float'), ast.Constant(value=None)])
-            ),
-            _argument(
-                'param_styles', _union_expr([_name('dict'), ast.Constant(value=None)])
-            ),
-        ],
-        kw_defaults=[
-            ast.Constant(value=None),  # params
-            ast.Constant(value=None),  # headers
-            ast.Constant(value=None),  # json
-            ast.Constant(value=None),  # data
-            ast.Constant(value=None),  # files
-            ast.Constant(value=None),  # content
-            ast.Constant(value=None),  # timeout
-            ast.Constant(value=None),  # param_styles
-        ],
-        kwarg=None,
-        defaults=[],
-    )
+    args = _request_method_args()
 
     # Build the request call with all parameters
     request_call: ast.expr = _call(
         func=_attr('self', request_method),
         args=[_name('method'), _name('path')],
         keywords=[
-            ast.keyword(arg='params', value=_name('params')),
-            ast.keyword(arg='headers', value=_name('headers')),
-            ast.keyword(arg='json', value=_name('json')),
-            ast.keyword(arg='data', value=_name('data')),
-            ast.keyword(arg='files', value=_name('files')),
-            ast.keyword(arg='content', value=_name('content')),
-            ast.keyword(arg='timeout', value=_name('timeout')),
-            ast.keyword(arg='param_styles', value=_name('param_styles')),
+            ast.keyword(arg=kw.arg, value=_name(kw.arg)) for kw in args.kwonlyargs
         ],
     )
 
@@ -1407,10 +1047,7 @@ def _build_request_json_method(
         return _function_def(
             name=method_name, args=args, body=body, returns=_name('Any'), is_async=True
         )
-    else:
-        return _function_def(
-            name=method_name, args=args, body=body, returns=_name('Any')
-        )
+    return _function_def(name=method_name, args=args, body=body, returns=_name('Any'))
 
 
 def _build_request_method(
@@ -1423,43 +1060,7 @@ def _build_request_method(
         has_auth: Whether the client has an ``_apply_auth`` method to call.
     """
     method_name = '_request_async' if is_async else '_request'
-
-    args = ast.arguments(
-        posonlyargs=[],
-        args=[
-            _argument('self'),
-            _argument('method', _name('str')),
-            _argument('path', _name('str')),
-        ],
-        kwonlyargs=[
-            _argument('params', _union_expr([_name('dict'), ast.Constant(value=None)])),
-            _argument(
-                'headers', _union_expr([_name('dict'), ast.Constant(value=None)])
-            ),
-            _argument('json', _union_expr([_name('Any'), ast.Constant(value=None)])),
-            _argument('data', _union_expr([_name('Any'), ast.Constant(value=None)])),
-            _argument('files', _union_expr([_name('Any'), ast.Constant(value=None)])),
-            _argument('content', _union_expr([_name('Any'), ast.Constant(value=None)])),
-            _argument(
-                'timeout', _union_expr([_name('float'), ast.Constant(value=None)])
-            ),
-            _argument(
-                'param_styles', _union_expr([_name('dict'), ast.Constant(value=None)])
-            ),
-        ],
-        kw_defaults=[
-            ast.Constant(value=None),  # params
-            ast.Constant(value=None),  # headers
-            ast.Constant(value=None),  # json
-            ast.Constant(value=None),  # data
-            ast.Constant(value=None),  # files
-            ast.Constant(value=None),  # content
-            ast.Constant(value=None),  # timeout
-            ast.Constant(value=None),  # param_styles
-        ],
-        kwarg=None,
-        defaults=[],
-    )
+    args = _request_method_args()
 
     # Build URL: f"{self.base_url}{path}"
     url_expr = ast.JoinedStr(
@@ -1492,10 +1093,14 @@ def _build_request_method(
         orelse=_attr('self', 'timeout'),
     )
 
+    body = _build_request_body(
+        url_expr,
+        merged_headers,
+        timeout_expr,
+        is_async=is_async,
+        has_auth=has_auth,
+    )
     if is_async:
-        body = _build_async_request_body(
-            url_expr, merged_headers, timeout_expr, has_auth=has_auth
-        )
         return _function_def(
             name=method_name,
             args=args,
@@ -1503,13 +1108,9 @@ def _build_request_method(
             returns=_name('Response'),
             is_async=True,
         )
-    else:
-        body = _build_sync_request_body(
-            url_expr, merged_headers, timeout_expr, has_auth=has_auth
-        )
-        return _function_def(
-            name=method_name, args=args, body=body, returns=_name('Response')
-        )
+    return _function_def(
+        name=method_name, args=args, body=body, returns=_name('Response')
+    )
 
 
 def _build_apply_auth_call(has_auth: bool) -> list[ast.stmt]:
@@ -1529,10 +1130,13 @@ def _build_wire_format_stmts() -> list[ast.stmt]:
     Generates::
 
         request['params'] = serialize_query_params(request.get('params'), param_styles)
-        request['headers'] = serialize_headers(request.get('headers'))
+        request['headers'] = serialize_headers(request.get('headers'), param_styles)
+        _cookie_header = serialize_cookies(request.pop('cookies', None), param_styles)
 
     These run *after* ``_before_request`` so the hook still sees (and can
-    mutate) plain dicts, while anything it adds is serialized too.
+    mutate) plain dicts, while anything it adds is serialized too. The cookie
+    header is attached to the built request (see ``_build_send_request_stmt``)
+    so httpx still adds the client's cookie-jar cookies.
     """
 
     def _request_item(key: str) -> ast.expr:
@@ -1555,7 +1159,23 @@ def _build_wire_format_stmts() -> list[ast.stmt]:
         ),
         _assign(
             _request_item('headers'),
-            _call(_name('serialize_headers'), args=[_request_get('headers')]),
+            _call(
+                _name('serialize_headers'),
+                args=[_request_get('headers'), _name('param_styles')],
+            ),
+        ),
+        _assign(
+            _name('_cookie_header'),
+            _call(
+                _name('serialize_cookies'),
+                args=[
+                    _call(
+                        _attr('request', 'pop'),
+                        args=[ast.Constant(value='cookies'), ast.Constant(value=None)],
+                    ),
+                    _name('param_styles'),
+                ],
+            ),
         ),
     ]
 
@@ -1566,7 +1186,8 @@ def _build_request_dict(
     """Build the mutable request-kwargs dict passed through ``_before_request``.
 
     Keys match ``httpx2.Client.request`` parameters so the dict can be splatted
-    with ``**request`` into the send call.
+    with ``**request`` into the send call.  ``cookies`` is popped and merged
+    into ``headers['Cookie']`` by ``_build_wire_format_stmts`` after hooks run.
     """
     return ast.Dict(
         keys=[
@@ -1574,6 +1195,7 @@ def _build_request_dict(
             ast.Constant(value='url'),
             ast.Constant(value='params'),
             ast.Constant(value='headers'),
+            ast.Constant(value='cookies'),
             ast.Constant(value='json'),
             ast.Constant(value='data'),
             ast.Constant(value='files'),
@@ -1585,6 +1207,7 @@ def _build_request_dict(
             url_expr,
             _name('params'),
             merged_headers,
+            _name('cookies'),
             _name('json'),
             _name('data'),
             _name('files'),
@@ -1594,36 +1217,15 @@ def _build_request_dict(
     )
 
 
-def _build_before_request_call() -> ast.stmt:
-    """Build: ``request = self._before_request(request) or request``."""
+def _build_before_request_call(*, is_async: bool) -> ast.stmt:
+    """Build ``request = [await] self._[async_]before_request(request) or request``."""
+    hook_name = '_async_before_request' if is_async else '_before_request'
+    hook_call: ast.expr = _call(_attr('self', hook_name), args=[_name('request')])
+    if is_async:
+        hook_call = ast.Await(value=hook_call)
     return _assign(
         _name('request'),
-        ast.BoolOp(
-            op=ast.Or(),
-            values=[
-                _call(_attr('self', '_before_request'), args=[_name('request')]),
-                _name('request'),
-            ],
-        ),
-    )
-
-
-def _build_async_before_request_call() -> ast.stmt:
-    """Build: ``request = await self._async_before_request(request) or request``."""
-    return _assign(
-        _name('request'),
-        ast.BoolOp(
-            op=ast.Or(),
-            values=[
-                ast.Await(
-                    value=_call(
-                        _attr('self', '_async_before_request'),
-                        args=[_name('request')],
-                    )
-                ),
-                _name('request'),
-            ],
-        ),
+        ast.BoolOp(op=ast.Or(), values=[hook_call, _name('request')]),
     )
 
 
@@ -1750,97 +1352,41 @@ def _unreachable_retry_raise() -> ast.stmt:
     )
 
 
-def _build_sync_request_body(
-    url_expr: ast.expr,
-    merged_headers: ast.expr,
-    timeout_expr: ast.expr,
-    has_auth: bool = False,
-) -> list[ast.stmt]:
-    """Build the body for sync _request method with retry loop."""
-    request_dict_stmt = _assign(
-        _name('request'), _build_request_dict(url_expr, merged_headers, timeout_expr)
-    )
-    before_request_stmt = _build_before_request_call()
+def _send_built_request(client_expr: ast.expr) -> ast.expr:
+    """``client.send(attach_cookies(client.build_request(**request), _cookie_header))``.
 
-    request_stmt = _assign(
-        _name('response'),
-        _call(
-            _attr(_attr('self', '_sync_client'), 'request'),
-            keywords=[ast.keyword(arg=None, value=_name('request'))],
-        ),
-    )
-
-    try_body = [
-        request_dict_stmt,
-        *_build_apply_auth_call(has_auth),
-        before_request_stmt,
-        *_build_wire_format_stmts(),
-        _log_request_stmt(),
-        request_stmt,
-        _log_response_stmt(),
-        _build_retry_check('_backoff_sleep', is_async=False),
-        ast.Return(value=_name('response')),
-    ]
-
-    for_loop = ast.For(
-        target=ast.Name(id='attempt', ctx=ast.Store()),
-        iter=_call(
-            _name('range'),
-            [
-                ast.BinOp(
-                    left=_attr('self', 'max_retries'),
-                    op=ast.Add(),
-                    right=ast.Constant(value=1),
-                )
-            ],
-        ),
-        body=[
-            ast.Try(
-                body=try_body,
-                handlers=[_build_transport_handler('_backoff_sleep', is_async=False)],
-                orelse=[],
-                finalbody=[],
-            )
-        ],
-        orelse=[],
-    )
-
-    return [for_loop, _unreachable_retry_raise()]
-
-
-def _build_async_request_body(
-    url_expr: ast.expr,
-    merged_headers: ast.expr,
-    timeout_expr: ast.expr,
-    has_auth: bool = False,
-) -> list[ast.stmt]:
-    """Build the body for async _request_async method with retry loop.
-
-    Uses self._async_client when the caller provided one (e.g. a MockTransport in
-    tests), otherwise creates a per-call AsyncClient to avoid event-loop binding
-    issues when coroutines are dispatched to a thread via run_sync / run_concurrently.
+    Equivalent to ``client.request(**request)``, except that cookie
+    parameters are appended *after* httpx has added the client's cookie-jar
+    cookies; an explicit ``Cookie`` header up front would make httpx skip the
+    jar.
     """
-    request_dict_stmt = _assign(
-        _name('request'), _build_request_dict(url_expr, merged_headers, timeout_expr)
+    built = _call(
+        _attr(client_expr, 'build_request'),
+        keywords=[ast.keyword(arg=None, value=_name('request'))],
     )
-    before_request_stmt = _build_async_before_request_call()
+    return _call(
+        _attr(client_expr, 'send'),
+        args=[_call(_name('attach_cookies'), args=[built, _name('_cookie_header')])],
+    )
 
-    def _request_call(client_expr: ast.expr) -> ast.stmt:
+
+def _build_send_request_stmt(*, is_async: bool) -> ast.stmt:
+    """Build the sync or async httpx request dispatch statement."""
+    if not is_async:
         return _assign(
             _name('response'),
-            ast.Await(
-                value=_call(
-                    _attr(client_expr, 'request'),
-                    keywords=[ast.keyword(arg=None, value=_name('request'))],
-                )
-            ),
+            _send_built_request(_attr('self', '_sync_client')),
         )
 
-    # if self._async_client is not None:
-    #     response = await self._async_client.request(**request)
-    # else:
-    #     async with AsyncClient() as _owned_ac:
-    #         response = await _owned_ac.request(**request)
+    def _async_request_call(client_expr: ast.expr) -> ast.stmt:
+        return _assign(
+            _name('response'),
+            ast.Await(value=_send_built_request(client_expr)),
+        )
+
+    # Uses self._async_client when the caller provided one (e.g. a MockTransport
+    # in tests), otherwise creates a per-call AsyncClient to avoid event-loop
+    # binding issues when coroutines are dispatched via run_sync / run_concurrently.
     async_with_stmt = ast.AsyncWith(
         items=[
             ast.withitem(
@@ -1848,28 +1394,41 @@ def _build_async_request_body(
                 optional_vars=ast.Name(id='_owned_ac', ctx=ast.Store()),
             )
         ],
-        body=[_request_call(_name('_owned_ac'))],
+        body=[_async_request_call(_name('_owned_ac'))],
     )
-
-    client_if = ast.If(
+    return ast.If(
         test=ast.Compare(
             left=_attr('self', '_async_client'),
             ops=[ast.IsNot()],
             comparators=[ast.Constant(value=None)],
         ),
-        body=[_request_call(_attr('self', '_async_client'))],
+        body=[_async_request_call(_attr('self', '_async_client'))],
         orelse=[async_with_stmt],
     )
 
+
+def _build_request_body(
+    url_expr: ast.expr,
+    merged_headers: ast.expr,
+    timeout_expr: ast.expr,
+    *,
+    is_async: bool,
+    has_auth: bool = False,
+) -> list[ast.stmt]:
+    """Build the sync or async ``_request`` retry-loop body."""
+    backoff_fn = '_backoff_sleep_async' if is_async else '_backoff_sleep'
     try_body = [
-        request_dict_stmt,
+        _assign(
+            _name('request'),
+            _build_request_dict(url_expr, merged_headers, timeout_expr),
+        ),
         *_build_apply_auth_call(has_auth),
-        before_request_stmt,
+        _build_before_request_call(is_async=is_async),
         *_build_wire_format_stmts(),
         _log_request_stmt(),
-        client_if,
+        _build_send_request_stmt(is_async=is_async),
         _log_response_stmt(),
-        _build_retry_check('_backoff_sleep_async', is_async=True),
+        _build_retry_check(backoff_fn, is_async=is_async),
         ast.Return(value=_name('response')),
     ]
 
@@ -1888,9 +1447,7 @@ def _build_async_request_body(
         body=[
             ast.Try(
                 body=try_body,
-                handlers=[
-                    _build_transport_handler('_backoff_sleep_async', is_async=True)
-                ],
+                handlers=[_build_transport_handler(backoff_fn, is_async=is_async)],
                 orelse=[],
                 finalbody=[],
             )
@@ -1903,11 +1460,8 @@ def _build_async_request_body(
 
 def log_env_var_name(client_name: str) -> str:
     """``PetStoreClient`` -> ``PET_STORE_LOG``: the variable that turns logging on."""
-    import re as _re
-
     stem = client_name.removesuffix('Client') or 'API'
-    words = _re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '_', stem)
-    cleaned = _re.sub(r'[^A-Za-z0-9]+', '_', words).strip('_').upper() or 'API'
+    cleaned = to_env_var_name(stem, default='API')
     if cleaned[0].isdigit():
         cleaned = f'API_{cleaned}'
     return f'{cleaned}_LOG'
@@ -1945,14 +1499,6 @@ def build_logging_setup(
         ),
     ]
     return stmts, {'._logging': {'configure_from_env'}}
-
-
-def _merge_imports(target: ImportDict, source: ImportDict) -> None:
-    """Merge source imports into target imports."""
-    for module, names in source.items():
-        if module not in target:
-            target[module] = set()
-        target[module].update(names)
 
 
 def generate_client_stub(

@@ -42,7 +42,8 @@ import ast
 import fnmatch
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack, cast
 
@@ -52,6 +53,7 @@ from otterapi.codegen.ast_utils import (
     _all,
     _name,
     annotation_includes_none,
+    list_item_type,
     strip_optional,
 )
 from otterapi.codegen.dataframes import get_dataframe_config_for_endpoint
@@ -180,20 +182,8 @@ class TypeResolver:
 
     @staticmethod
     def _list_item_type(type_ast: ast.expr | None) -> ast.expr | None:
-        """Return the item-type AST if ``type_ast`` is ``list[ItemType]``, else None.
-
-        Sees through an optional wrapper so ``list[X] | None`` still yields ``X``.
-        """
-        if type_ast is None:
-            return None
-        type_ast = strip_optional(type_ast)
-        if (
-            isinstance(type_ast, ast.Subscript)
-            and isinstance(type_ast.value, ast.Name)
-            and type_ast.value.id == 'list'
-        ):
-            return type_ast.slice
-        return None
+        """Return the item-type AST if ``type_ast`` is ``list[ItemType]``, else None."""
+        return list_item_type(type_ast)
 
     def item_type_ast(
         self, endpoint: Endpoint, data_path: str | None = None
@@ -543,6 +533,20 @@ class EndpointContext:
         )
 
 
+#: Structured role of an emitted function within its endpoint family.
+#: Matches the ``Query`` / ``AsyncQuery`` binding keys so layout writers never
+#: have to guess a function's role from its name suffix.
+VariantBinding = Literal[
+    'fetch',
+    'iterate',
+    'page',
+    'pages',
+    'to_pandas',
+    'to_polars',
+    'export',
+]
+
+
 @dataclass
 class EmitSink:
     """Accumulator for one output file: statements, imports, names, feature flags."""
@@ -557,10 +561,30 @@ class EmitSink:
     #: preamble functions have no owner). Used by layout writers that group
     #: functions by endpoint / resource.
     owners: dict[str, Endpoint] = field(default_factory=dict)
+    #: Maps each emitted function name to its structured variant role
+    #: (``'fetch'``, ``'iterate'``, ``'to_pandas'``, ...).
+    variants: dict[str, VariantBinding] = field(default_factory=dict)
     _current_endpoint: Endpoint | None = None
     _seen: set[str] = field(default_factory=set)
 
-    def add(self, fn: ast.stmt, name: str, imports: dict[str, set[str]]) -> None:
+    @contextmanager
+    def for_endpoint(self, endpoint: Endpoint) -> Iterator[None]:
+        """Scope emitted functions to ``endpoint`` so ownership is recorded."""
+        previous = self._current_endpoint
+        self._current_endpoint = endpoint
+        try:
+            yield
+        finally:
+            self._current_endpoint = previous
+
+    def add(
+        self,
+        fn: ast.stmt,
+        name: str,
+        imports: dict[str, set[str]],
+        *,
+        variant: VariantBinding | None = None,
+    ) -> None:
         """Append a generated function; a duplicate name fails generation."""
         if name in self._seen:
             first = self.owners.get(name)
@@ -583,6 +607,8 @@ class EmitSink:
         self.imports.add_imports(imports)
         if self._current_endpoint is not None:
             self.owners[name] = self._current_endpoint
+        if variant is not None:
+            self.variants[name] = variant
 
 
 # =============================================================================
@@ -639,7 +665,7 @@ def _paginated(
     assert ctx.pag_config is not None
     return {
         'response_type': ctx.endpoint.response_type,
-        'pagination_style': PaginationStyle(ctx.pag_config.style),
+        'pagination_style': ctx.pag_config.style,
         'pagination_config': ctx.pag_config,
         'item_type_ast': item_type_ast,
         'item_type_imports': item_type_imports,
@@ -715,7 +741,12 @@ class CoreEndpointFeature(EndpointFeature):
                     response_type_imports=response_type_imports,
                     with_response=with_response,
                 )
-                sink.add(fn, fn_name, imports)
+                sink.add(
+                    fn,
+                    fn_name,
+                    imports,
+                    variant=None if with_response else 'fetch',
+                )
 
     def _emit_paginated(self, ctx: EndpointContext, sink: EmitSink) -> None:
         ep = ctx.endpoint
@@ -727,14 +758,14 @@ class CoreEndpointFeature(EndpointFeature):
 
         for is_async, fn_name in ctx.name_pairs:
             fn, imports = endpoint_fn(ep, fn_name, is_async, **paginated)
-            sink.add(fn, fn_name, imports)
+            sink.add(fn, fn_name, imports, variant='fetch')
 
         for is_async, base_fn_name in ctx.name_pairs:
             iter_fn_name = f'{base_fn_name}_iter'
             fn, imports = endpoint_fn(
                 ep, iter_fn_name, is_async, is_iterator=True, **paginated
             )
-            sink.add(fn, iter_fn_name, imports)
+            sink.add(fn, iter_fn_name, imports, variant='iterate')
 
         pagination = ctx.config.pagination
         if pagination is None or not pagination.page_variants:
@@ -745,7 +776,7 @@ class CoreEndpointFeature(EndpointFeature):
                 fn, imports = endpoint_fn(
                     ep, page_fn_name, is_async, page_mode=page_mode, **paginated
                 )
-                sink.add(fn, page_fn_name, imports)
+                sink.add(fn, page_fn_name, imports, variant=page_mode)
 
     def file_imports(self, sink: EmitSink) -> list[ast.stmt]:
         if not sink.has_pagination:
@@ -837,7 +868,12 @@ class DataFrameFeature(EndpointFeature):
                     is_paginated_dataframe=True,
                     **_paginated(ctx, item_type_ast, item_type_imports),
                 )
-                sink.add(fn, fn_name, imports)
+                sink.add(
+                    fn,
+                    fn_name,
+                    imports,
+                    variant='to_pandas' if library == 'pandas' else 'to_polars',
+                )
                 emitted = True
         return emitted
 
@@ -879,7 +915,12 @@ class DataFrameFeature(EndpointFeature):
                     dataframe_library=DataFrameLibrary(library),
                     dataframe_path=df_config.path,
                 )
-                sink.add(fn, fn_name, imports)
+                sink.add(
+                    fn,
+                    fn_name,
+                    imports,
+                    variant='to_pandas' if library == 'pandas' else 'to_polars',
+                )
                 emitted = True
         return emitted
 
@@ -952,7 +993,7 @@ class ExportFeature(EndpointFeature):
                 pagination_style=ctx.pag_config.style,
                 pagination_config=ctx.pag_config,
             )
-            sink.add(fn, fn_name, imports)
+            sink.add(fn, fn_name, imports, variant='export')
 
     def emit_standalone(self, ctx: EndpointContext, sink: EmitSink) -> None:
         """Emit sync+async export wrappers for a non-paginated list endpoint."""
@@ -1004,7 +1045,7 @@ class ExportFeature(EndpointFeature):
                 default_batch_size=cfg.export.batch_size,
                 target_returns_optional=target_returns_optional,
             )
-            sink.add(fn, fn_name, imports)
+            sink.add(fn, fn_name, imports, variant='export')
 
     @staticmethod
     def _base_return_is_optional(ctx: EndpointContext, data_path: str | None) -> bool:
@@ -1057,30 +1098,30 @@ def emit_endpoint(ctx: EndpointContext, sink: EmitSink) -> None:
     The DataFrame-before-export vs export-in-between ordering is exactly why this
     is a hand-written orchestrator rather than a flat feature loop.
     """
-    sink._current_endpoint = ctx.endpoint
-    generated_paginated_df = False
-    # The file-level flags are OR-ed *after* each feature call and never used
-    # to short-circuit it: ``flag = flag or emit(...)`` would skip the emit for
-    # every endpoint after the first one that set the flag, silently dropping
-    # the DataFrame / export variants of all but the first list endpoint.
-    if ctx.pag_config is not None:
-        sink.has_pagination = True
-        _CORE.emit(ctx, sink)
-        generated_paginated_df = _DATAFRAME.emit_paginated(ctx, sink)
-        sink.has_dataframe |= generated_paginated_df
-        _EXPORT.emit_paginated(ctx, sink)
-    else:
-        _CORE.emit(ctx, sink)
+    with sink.for_endpoint(ctx.endpoint):
+        generated_paginated_df = False
+        # The file-level flags are OR-ed *after* each feature call and never used
+        # to short-circuit it: ``flag = flag or emit(...)`` would skip the emit for
+        # every endpoint after the first one that set the flag, silently dropping
+        # the DataFrame / export variants of all but the first list endpoint.
+        if ctx.pag_config is not None:
+            sink.has_pagination = True
+            _CORE.emit(ctx, sink)
+            generated_paginated_df = _DATAFRAME.emit_paginated(ctx, sink)
+            sink.has_dataframe |= generated_paginated_df
+            _EXPORT.emit_paginated(ctx, sink)
+        else:
+            _CORE.emit(ctx, sink)
 
-    if not generated_paginated_df:
-        sink.has_dataframe |= _DATAFRAME.emit_standalone(ctx, sink)
+        if not generated_paginated_df:
+            sink.has_dataframe |= _DATAFRAME.emit_standalone(ctx, sink)
 
-    if ctx.pag_config is None:
-        _EXPORT.emit_standalone(ctx, sink)
+        if ctx.pag_config is None:
+            _EXPORT.emit_standalone(ctx, sink)
 
-    # Orthogonal families run generically after the coupled triad.
-    for feature in ADDITIONAL_FEATURES:
-        feature.emit(ctx, sink)
+        # Orthogonal families run generically after the coupled triad.
+        for feature in ADDITIONAL_FEATURES:
+            feature.emit(ctx, sink)
 
 
 def finalize_file_imports(sink: EmitSink, resolver: TypeResolver) -> list[ast.stmt]:
@@ -1099,6 +1140,7 @@ def finalize_file_imports(sink: EmitSink, resolver: TypeResolver) -> list[ast.st
                 'format_path_param',
                 'build_request_body',
                 'build_multipart_body',
+                'dump_json_body',
             }
         }
     )
@@ -1137,7 +1179,7 @@ def assemble_module_body(
         models_module = MODELS_MODULE
         if package_depth > 1:
             models_module = '.' * package_depth + MODELS_MODULE.lstrip('.')
-        model_names = sink.imports._imports.get(models_module, set())
+        model_names = set(sink.imports.names_for(models_module))
         if reexport_model_exclude_patterns:
             model_names = {
                 n

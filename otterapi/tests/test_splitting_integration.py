@@ -498,3 +498,67 @@ class TestNestedSplitImports:
         assert hasattr(root, 'get_pet')
         module = importlib.import_module('nested_pkg.store.pets')
         assert callable(module.get_pet)
+
+
+class TestReservedModuleNamesEndToEnd:
+    """A tag named like a generated file must not overwrite that file."""
+
+    def test_models_and_client_tags_keep_the_package_importable(self, tmp_path: Path):
+        ok = {
+            '200': {
+                'description': 'ok',
+                'content': {
+                    'application/json': {
+                        'schema': {'$ref': '#/components/schemas/Item'}
+                    }
+                },
+            }
+        }
+        spec = {
+            'openapi': '3.0.3',
+            'info': {'title': 'Reserved', 'version': '1.0'},
+            'servers': [{'url': 'https://example.test'}],
+            'paths': {
+                '/models': {
+                    'get': {
+                        'operationId': 'listModels',
+                        'tags': ['Models'],
+                        'responses': ok,
+                    }
+                },
+                '/clients': {
+                    'get': {
+                        'operationId': 'listClients',
+                        'tags': ['Client'],
+                        'responses': ok,
+                    }
+                },
+            },
+            'components': {
+                'schemas': {
+                    'Item': {
+                        'type': 'object',
+                        'properties': {'id': {'type': 'integer'}},
+                    }
+                }
+            },
+        }
+        spec_file = tmp_path / 'openapi.json'
+        spec_file.write_text(json.dumps(spec), encoding='utf-8')
+        output = tmp_path / 'reserved_pkg'
+        Codegen(
+            DocumentConfig(
+                source=str(spec_file),
+                output=str(output),
+                module_split=ModuleSplitConfig(
+                    enabled=True, strategy='tag', min_endpoints=1
+                ),
+            )
+        ).generate()
+
+        assert 'class Item' in (output / 'models.py').read_text()
+        assert (output / 'models_.py').exists()
+        assert (output / 'client_.py').exists()
+        pkg = import_fresh(tmp_path, 'reserved_pkg')
+        assert hasattr(pkg, 'Client')
+        assert hasattr(pkg, 'list_models') and hasattr(pkg, 'list_clients')

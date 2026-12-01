@@ -18,12 +18,20 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from otterapi.codegen.ast_utils import _call, _name, _subscript, _union_expr
+from otterapi.codegen.ast_utils import (
+    _call,
+    _name,
+    _subscript,
+    _union_expr,
+    annotation_includes_none,
+)
 from otterapi.codegen.utils import (
     OpenAPIProcessor,
     sanitize_identifier,
+    sanitize_name_python_keywords,
     sanitize_parameter_field_name,
 )
+from otterapi.exceptions import SchemaReferenceError
 from otterapi.openapi.constants import (
     MediaType,
     base_media_type,
@@ -101,6 +109,8 @@ _PYDANTIC_RESERVED_NAMES: frozenset[str] = frozenset(
     }
 )
 
+_COMPONENT_SCHEMA_PREFIX = '#/components/schemas/'
+
 __all__ = [
     'Type',
     'Parameter',
@@ -173,11 +183,6 @@ class Type:
         default_factory=dict
     )
     annotation_imports: dict[str, set[str]] = dataclasses.field(default_factory=dict)
-
-    def __hash__(self):
-        """Make Type hashable based on its name (for use in sets/dicts)."""
-        # We only hash based on name since we use name as the key in the types dict
-        return hash(self.name)
 
     def add_dependency(self, type_: 'Type') -> None:
         if type_.name is not None:
@@ -521,6 +526,26 @@ def _schema_constraints_to_field_kwargs(schema: 'Schema') -> list[ast.keyword]:
     return kwargs
 
 
+def _single_tag(schema: Schema) -> list[Any] | None:
+    """The one value a discriminator property pins, from ``enum`` or ``const``."""
+    if schema.enum and len(schema.enum) == 1:
+        return list(schema.enum)
+    if 'const' in schema.model_fields_set and isinstance(
+        schema.const, (str, int, bool)
+    ):
+        return [schema.const]
+    return None
+
+
+def _is_enum(type_: Type) -> bool:
+    """True for a generated ``Enum``/``StrEnum`` class (also tagged ``'model'``)."""
+    impl = type_.implementation_ast
+    return isinstance(impl, ast.ClassDef) and any(
+        isinstance(base, ast.Name) and base.id in ('Enum', 'StrEnum')
+        for base in impl.bases
+    )
+
+
 def _iter_schemas(root: Any) -> Iterator[Schema]:
     """Yield every ``Schema`` reachable from ``root`` (an OpenAPI document).
 
@@ -553,15 +578,6 @@ def _iter_schemas(root: Any) -> Iterator[Schema]:
         )
 
 
-def _binop_includes_none(node: ast.expr) -> bool:
-    """Return True if a BitOr chain contains ``None`` as one of the operands."""
-    if isinstance(node, ast.Constant) and node.value is None:
-        return True
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        return _binop_includes_none(node.left) or _binop_includes_none(node.right)
-    return False
-
-
 @dataclasses.dataclass
 class TypeGenerator(OpenAPIProcessor):
     types: dict[str, Type] = dataclasses.field(default_factory=dict)
@@ -572,11 +588,23 @@ class TypeGenerator(OpenAPIProcessor):
     _building: list[str] = dataclasses.field(default_factory=list, init=False)
     # Names of models that participate in a reference cycle (need model_rebuild).
     _cyclic: set[str] = dataclasses.field(default_factory=set, init=False)
+
+    @property
+    def cyclic_models(self) -> frozenset[str]:
+        """Names of generated models that participate in a reference cycle."""
+        return frozenset(self._cyclic)
+
     # Names of *union* schemas (anyOf/oneOf) currently being expanded. A named
     # union is inlined (it has no cached class to break a cycle on), so a variant
     # that refs back to it would recurse forever; this tracks in-progress unions
     # so the re-entry can fall back to ``Any`` instead.
     _building_unions: set[str] = dataclasses.field(default_factory=set, init=False)
+    # Model name -> refs of the components owning it (see _component_names).
+    _component_name_owners: dict[str, set[str]] | None = dataclasses.field(
+        default=None, init=False
+    )
+    # Locations already warned about by _boolean_schema_to_type.
+    _warned_false_schemas: set[str] = dataclasses.field(default_factory=set, init=False)
     # ``$ref`` path -> name of the type generated for it (see schema_to_type).
     _ref_type_names: dict[str, str] = dataclasses.field(
         default_factory=dict, init=False
@@ -652,8 +680,8 @@ class TypeGenerator(OpenAPIProcessor):
         self.types[type_.name] = type_
         return type_
 
-    @staticmethod
     def _resolve_enum_name(
+        self,
         schema: Schema,
         name: str | None,
         base_name: str | None,
@@ -666,17 +694,22 @@ class TypeGenerator(OpenAPIProcessor):
         if enum_name:
             return enum_name
 
+        # Derived names yield to a component that owns the same name.
         if field_name:
             # e.g., Pet + status -> 'PetStatus', Order + status -> 'OrderStatus'
-            field_part = sanitize_identifier(field_name)
+            field_part = sanitize_identifier(field_name, escape_keywords=False)
             if field_part:
                 field_part = field_part[0].upper() + field_part[1:]
             if base_name:
-                return f'{sanitize_identifier(base_name)}{field_part}'
-            return field_part
+                base_part = sanitize_identifier(base_name, escape_keywords=False)
+                derived = f'{base_part}{field_part}'
+            else:
+                derived = sanitize_name_python_keywords(field_part)
+            return self._claim_name(derived, None) or derived
 
         if base_name:
-            return f'{sanitize_identifier(base_name)}Enum'
+            derived = f'{sanitize_identifier(base_name, escape_keywords=False)}Enum'
+            return self._claim_name(derived, None) or derived
 
         return 'AutoEnum'
 
@@ -736,7 +769,7 @@ class TypeGenerator(OpenAPIProcessor):
             if value is None:
                 continue
             if isinstance(value, str):
-                member_name = sanitize_identifier(value).upper()
+                member_name = sanitize_identifier(value, escape_keywords=False).upper()
                 if member_name and member_name[0].isdigit():
                     member_name = f'_{member_name}'
             else:
@@ -1039,7 +1072,10 @@ class TypeGenerator(OpenAPIProcessor):
         -- whatever order the properties come in.
         """
         if hasattr(field_schema, 'ref'):
-            field_schema, _ = self._resolve_reference(field_schema)
+            resolved_field, _ = self._resolve_reference(field_schema)
+            field_schema = (
+                resolved_field if isinstance(resolved_field, Schema) else Schema()
+            )
 
         field_keywords = []
 
@@ -1146,44 +1182,31 @@ class TypeGenerator(OpenAPIProcessor):
     @classmethod
     def _type_already_nullable(cls, type_: Type) -> bool:
         """Check if a type's annotation already includes None."""
-        return cls._annotation_includes_none(type_.annotation_ast)
-
-    @staticmethod
-    def _annotation_includes_none(annotation: ast.expr | None) -> bool:
-        """Check if an annotation expression already includes None.
-
-        Handles both the ``Union[X, None]`` (Subscript) form and the
-        ``X | None`` (BinOp chain) form generated by ``_union_expr``.
-        """
-        # A bare ``None`` annotation (from a ``null``-typed schema) is already
-        # None -- wrapping it would produce the invalid ``None | None``, which
-        # raises ``TypeError`` when pydantic evaluates the annotation.
-        if TypeGenerator._is_none_annotation(annotation):
-            return True
-        # Union[..., None] form
-        if isinstance(annotation, ast.Subscript):
-            if (
-                isinstance(annotation.value, ast.Name)
-                and annotation.value.id == 'Union'
-            ):
-                if isinstance(annotation.slice, ast.Tuple):
-                    return any(
-                        isinstance(elt, ast.Constant) and elt.value is None
-                        for elt in annotation.slice.elts
-                    )
-        # X | None  (or X | Y | None) form — produced by _union_expr
-        if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
-            return _binop_includes_none(annotation)
-        return False
+        return annotation_includes_none(type_.annotation_ast)
 
     def _build_allof_base_types(
         self, schema: Schema, base_name: str | None
     ) -> list[Type]:
         """Create object types for each ``allOf`` member to use as model bases."""
-        return [
-            self._create_object_type(schema=base_schema, base_name=base_name)
-            for base_schema in schema.allOf or []
-        ]
+        bases: list[Type] = []
+        for base_schema in schema.allOf or []:
+            if isinstance(base_schema, bool):
+                if not base_schema:
+                    self._boolean_schema_to_type(
+                        base_schema, context=f'{base_name or "<inline>"}.allOf'
+                    )
+                continue
+            if isinstance(base_schema, Reference):
+                # Reuse the model a $ref already built: rebuilding it can type
+                # its fields differently and register a renamed duplicate.
+                cached = self.schema_to_type(base_schema, base_name=base_name)
+                if cached.type == 'model' and cached.name and not _is_enum(cached):
+                    bases.append(cached)
+                    continue
+            bases.append(
+                self._create_object_type(schema=base_schema, base_name=base_name)
+            )
+        return bases
 
     def _discriminator_is_literal(self, schema: Schema) -> bool:
         """Check that every variant pins the discriminator to one enum value.
@@ -1199,15 +1222,17 @@ class TypeGenerator(OpenAPIProcessor):
             return False
         variants = schema.anyOf or schema.oneOf or []
         for variant in variants:
+            if isinstance(variant, bool):
+                return False
             resolved, _ = self._resolve_reference(variant)
-            if resolved is None:
+            if not isinstance(resolved, Schema):
                 return False
             props = resolved.properties or {}
             disc_prop = props.get(prop_name)
             if disc_prop is None or not isinstance(disc_prop, Schema):
                 return False
-            # A single-value enum is the only reliable source of Literal.
-            if not (disc_prop.enum and len(disc_prop.enum) == 1):
+            # A single-value enum or a const is the only reliable source of Literal.
+            if _single_tag(disc_prop) is None:
                 return False
         return True
 
@@ -1237,10 +1262,16 @@ class TypeGenerator(OpenAPIProcessor):
                 if prop is None or not self._discriminator_is_literal(union):
                     continue
                 for variant in union.oneOf or union.anyOf or []:
+                    if isinstance(variant, bool):
+                        continue
                     resolved, _ = self._resolve_reference(variant)
+                    if not isinstance(resolved, Schema):
+                        continue
                     disc_prop = cast('Schema', (resolved.properties or {})[prop])
-                    tags.setdefault(id(resolved), {})[prop] = list(disc_prop.enum or [])
-            except (ValueError, KeyError):
+                    tags.setdefault(id(resolved), {})[prop] = (
+                        _single_tag(disc_prop) or []
+                    )
+            except (ValueError, KeyError, SchemaReferenceError):
                 continue
         return tags
 
@@ -1260,13 +1291,21 @@ class TypeGenerator(OpenAPIProcessor):
             for t in (schema.anyOf or schema.oneOf or [])
         ]
 
-        union_ast = _union_expr(
-            types=[t.annotation_ast for t in types_ if t.annotation_ast is not None]
-        )
+        # Variants can repeat a type: an alias (``A: {$ref: User}``) and its
+        # target are the same model.
+        members: dict[str, ast.expr] = {}
+        for t in types_:
+            if t.annotation_ast is not None:
+                members.setdefault(ast.dump(t.annotation_ast), t.annotation_ast)
+        union_ast = _union_expr(types=list(members.values()))
 
         extra_imports: dict[str, set[str]] = {}
         annotation_ast: ast.expr
-        if schema.discriminator is not None and self._discriminator_is_literal(schema):
+        if (
+            schema.discriminator is not None
+            and len(members) > 1
+            and self._discriminator_is_literal(schema)
+        ):
             discriminator_kw = ast.keyword(
                 arg='discriminator',
                 value=ast.Constant(value=schema.discriminator.propertyName),
@@ -1338,21 +1377,25 @@ class TypeGenerator(OpenAPIProcessor):
                 continue
 
             # Resolve reference to check for nullable
-            resolved_schema = cast('Schema', property_schema)
-            if hasattr(property_schema, 'ref') and property_schema.ref:
+            resolved_schema: Any = property_schema
+            if isinstance(property_schema, Reference):
                 resolved_schema, _ = self._resolve_reference(property_schema)
 
             is_nullable = (
-                self._is_nullable(resolved_schema) if resolved_schema else False
+                self._is_nullable(resolved_schema)
+                if isinstance(resolved_schema, Schema)
+                else False
             )
 
             type_ = self.schema_to_type(
-                property_schema, base_name=base_name, field_name=property_name
+                property_schema,
+                base_name=base_name,
+                field_name=property_name,
             )
             is_required = property_name in required_fields
             field = self._create_pydantic_field(
                 property_name,
-                cast('Schema', property_schema),
+                resolved_schema if isinstance(resolved_schema, Schema) else Schema(),
                 type_,
                 is_required,
                 is_nullable,
@@ -1566,7 +1609,7 @@ class TypeGenerator(OpenAPIProcessor):
         if schema.type != DataType.array:
             raise ValueError('Schema is not an array')
 
-        if not schema.items:
+        if schema.items is None or schema.items is True:
             type_ = Type(
                 reference=None,
                 name=None,
@@ -1609,31 +1652,47 @@ class TypeGenerator(OpenAPIProcessor):
         schema: Schema | Reference,
         name: str | None = None,
         base_name: str | None = None,
+        fallback_name: str | None = None,
+        owner_ref: str | None = None,
     ) -> Type:
-        schema, schema_name = self._resolve_reference(schema)
+        """Build the type for an object (or composition) schema.
+
+        ``name`` is the schema's own name (from its ``$ref`` or ``title``);
+        ``fallback_name`` is a caller-derived name (an inline parameter's
+        model) used only when the schema has none. ``owner_ref`` is the
+        ``$ref`` the schema was reached through, which decides whether it may
+        take a name reserved by a component (see ``_claim_name``).
+        """
+        if isinstance(schema, Reference):
+            owner_ref = schema.ref
+        resolved, schema_name = self._resolve_reference(schema)
+        if isinstance(resolved, bool):
+            return self._boolean_schema_to_type(
+                resolved, context=schema_name or name or base_name or '<inline>'
+            )
 
         # Handle additionalProperties for dict-like types
         if (
-            not schema.properties
-            and not schema.allOf
-            and not schema.anyOf
-            and not schema.oneOf
+            not resolved.properties
+            and not resolved.allOf
+            and not resolved.anyOf
+            and not resolved.oneOf
         ):
             # Check for additionalProperties to determine value type
             value_type_ast: ast.expr = ast.Name(id=Any.__name__, ctx=ast.Load())
             value_type_imports: dict[str, set[str]] = {Any.__module__: {Any.__name__}}
 
             if (
-                schema.additionalProperties is not None
-                and schema.additionalProperties is not True
+                resolved.additionalProperties is not None
+                and resolved.additionalProperties is not True
             ):
-                if schema.additionalProperties is False:
+                if resolved.additionalProperties is False:
                     # No additional properties allowed - still generate dict[str, Any]
                     pass
-                elif isinstance(schema.additionalProperties, (Schema, Reference)):
+                elif isinstance(resolved.additionalProperties, (Schema, Reference)):
                     # additionalProperties has a schema - use it for value type
                     additional_type = self.schema_to_type(
-                        schema.additionalProperties, base_name=base_name
+                        resolved.additionalProperties, base_name=base_name
                     )
                     assert additional_type.annotation_ast is not None
                     value_type_ast = additional_type.annotation_ast
@@ -1662,10 +1721,10 @@ class TypeGenerator(OpenAPIProcessor):
             # Track the value-type as a dependency so the topological sort
             # emits it before any model that contains this dict-typed field.
             if (
-                schema.additionalProperties is not None
-                and schema.additionalProperties is not True
-                and schema.additionalProperties is not False
-                and isinstance(schema.additionalProperties, (Schema, Reference))
+                resolved.additionalProperties is not None
+                and resolved.additionalProperties is not True
+                and resolved.additionalProperties is not False
+                and isinstance(resolved.additionalProperties, (Schema, Reference))
             ):
                 # additional_type was built above; re-reference it here.
                 # We do a quick look-up: if a named type was registered, add it.
@@ -1675,8 +1734,68 @@ class TypeGenerator(OpenAPIProcessor):
 
             return type_
 
+        own_name = schema_name or name
+        if not own_name and self._is_allof_alias(resolved):
+            # ``allOf: [$ref]`` is the usual way to decorate a reference (with a
+            # description or ``nullable``); an anonymous wrapper subclass adds
+            # nothing, so use the referenced type itself.
+            return self.schema_to_type(
+                cast('list', resolved.allOf)[0], base_name=base_name
+            )
+
         return self._create_pydantic_model(
-            schema, schema_name or name, base_name=base_name
+            resolved,
+            self._claim_name(own_name or fallback_name, owner_ref),
+            base_name=base_name,
+        )
+
+    def _component_names(self) -> dict[str, set[str]]:
+        """Model name -> refs of the components that generate a model by that name.
+
+        A component is named after its ``title`` when it has one, else its key.
+        """
+        if self._component_name_owners is None:
+            owners: dict[str, set[str]] = {}
+            components = self.openapi.components if self.openapi else None
+            for key, schema in ((components and components.schemas) or {}).items():
+                if isinstance(schema, bool):
+                    continue
+                title = getattr(schema, 'title', None)
+                model_name = sanitize_identifier(title or key)
+                ref = f'#/components/schemas/{key}'
+                owners.setdefault(model_name, set()).add(ref)
+            self._component_name_owners = owners
+        return self._component_name_owners
+
+    def _claim_name(self, name: str | None, owner_ref: str | None) -> str | None:
+        """``name``, or a suffixed variant when a different component owns it.
+
+        Components keep their own names however late they are first
+        referenced; derived names (inline parameter models, schemas reached
+        through a nested JSON Pointer) yield to them with a numeric suffix.
+        """
+        reserved = self._component_names()
+        owners = reserved.get(name) if name else None
+        if not name or not owners or owner_ref in owners:
+            return name
+        counter = 1
+        while f'{name}{counter}' in reserved:
+            counter += 1
+        return f'{name}{counter}'
+
+    @staticmethod
+    def _is_allof_alias(schema: Schema) -> bool:
+        """True for an ``allOf`` of exactly one member that adds no structure."""
+        ap = schema.additionalProperties
+        return (
+            len(schema.allOf or []) == 1
+            and not schema.properties
+            and not schema.anyOf
+            and not schema.oneOf
+            and not schema.patternProperties
+            and not isinstance(ap, (Schema, Reference))
+            and ap is not False
+            and schema.discriminator is None
         )
 
     def _referenced_type_name(self, ref: Reference) -> str | None:
@@ -1690,19 +1809,46 @@ class TypeGenerator(OpenAPIProcessor):
         """
         try:
             resolved, ref_based = self._resolve_reference(ref)
-        except ValueError:
+        except (ValueError, SchemaReferenceError):
             return None
         title = getattr(resolved, 'title', None)
-        return sanitize_identifier(title) if title else ref_based
+        return self._claim_name(
+            sanitize_identifier(title) if title else ref_based, ref.ref
+        )
+
+    def _boolean_schema_to_type(self, value: bool, context: str) -> Type:
+        """Map a JSON Schema boolean (`true` / `false`) to a Python type."""
+        if value:
+            return self._make_any_type()
+        # Every reference to a ``false`` component lands here with the same
+        # context (the component name); warn once per location, not per use.
+        if context not in self._warned_false_schemas:
+            self._warned_false_schemas.add(context)
+            logger.warning(
+                'Boolean `false` schema encountered for %s; falling back to Any.',
+                context,
+            )
+        return self._make_any_type()
 
     def schema_to_type(
         self,
-        schema: Schema | Reference,
+        schema: Schema | Reference | bool,
         base_name: str | None = None,
         field_name: str | None = None,
+        fallback_name: str | None = None,
     ) -> Type:
+        """Map ``schema`` to a Python type.
+
+        ``fallback_name`` names the model an inline, untitled object schema becomes;
+        without it the model is called ``UnnamedModel`` (numbered on reuse).
+        """
+        if isinstance(schema, bool):
+            context = '.'.join(part for part in (base_name, field_name) if part)
+            return self._boolean_schema_to_type(schema, context=context or '<inline>')
         if not isinstance(schema, Reference):
-            return self._schema_to_type_uncached(schema, base_name, field_name)
+            return self._schema_to_type_uncached(
+                schema, base_name, field_name, fallback_name
+            )
 
         # A ``$ref`` is cached by its own path: the generated model can be named
         # after the schema's ``title`` rather than its component key (Stripe:
@@ -1716,13 +1862,9 @@ class TypeGenerator(OpenAPIProcessor):
                 self._cyclic.update(self._building)
             return self.types[known]
 
-        sanitized_ref_name = sanitize_identifier(ref.split('/')[-1])
-        if sanitized_ref_name in self.types:
-            # If the cached type is still being built, this is a cycle;
-            # mark the whole in-progress chain that just closed.
-            if sanitized_ref_name in self._building:
-                self._cyclic.update(self._building)
-            return self.types[sanitized_ref_name]
+        aliased = self._alias_to_type(schema, base_name, field_name)
+        if aliased is not None:
+            return aliased
 
         # Re-entry while this very ref is still being built (a recursive
         # schema): break on its own placeholder, registered under the name the
@@ -1741,13 +1883,58 @@ class TypeGenerator(OpenAPIProcessor):
             self._ref_type_names[ref] = type_.name
         return type_
 
+    def _alias_to_type(
+        self, ref: Reference, base_name: str | None, field_name: str | None
+    ) -> Type | None:
+        """The target's type when ``ref`` points at a bare ``$ref`` alias.
+
+        ``UserAlias: {$ref: User}`` reuses ``User`` instead of emitting an
+        identical ``UserAlias`` class, and registers ``UserAlias = User`` so
+        the name still exists in the generated models. Chains (``A -> B ->
+        User``) alias every hop to the final model. Returns ``None`` when
+        ``ref`` is not an alias.
+        """
+        target_ref = self._schema_resolver().alias_target(ref.ref)
+        if target_ref is None:
+            return None
+        # Follows the whole chain first, so a $ref cycle raises here.
+        self._resolve_reference(ref)
+        target = self.schema_to_type(target_ref, base_name, field_name)
+        if target.name is None or target.name not in self.types:
+            return target
+        self._ref_type_names[ref.ref] = target.name
+        alias_name = sanitize_identifier(ref.ref.rsplit('/', 1)[-1])
+        direct = (
+            ref.ref.startswith(_COMPONENT_SCHEMA_PREFIX)
+            and '/' not in (ref.ref[len(_COMPONENT_SCHEMA_PREFIX) :])
+        )
+        if direct and alias_name != target.name and alias_name not in self.types:
+            self.types[alias_name] = Type(
+                reference=ref.ref,
+                name=alias_name,
+                type='root',
+                annotation_ast=_name(target.name),
+                implementation_ast=ast.Assign(
+                    targets=[ast.Name(id=alias_name, ctx=ast.Store())],
+                    value=_name(target.name),
+                ),
+                dependencies={target.name},
+            )
+        return target
+
     def _schema_to_type_uncached(
         self,
         schema: Schema | Reference,
         base_name: str | None = None,
         field_name: str | None = None,
+        fallback_name: str | None = None,
     ) -> Type:
-        schema, schema_name = self._resolve_reference(schema)
+        resolved, schema_name = self._resolve_reference(schema)
+        if isinstance(resolved, bool):
+            return self._boolean_schema_to_type(
+                resolved, context=schema_name or base_name or field_name or '<inline>'
+            )
+        owner_ref = schema.ref if isinstance(schema, Reference) else None
 
         # Use schema_name (from $ref) as base_name for nested types if available
         # This ensures enums inside Pet get names like "PetStatus" not "addPetRequestBodyStatus"
@@ -1758,7 +1945,7 @@ class TypeGenerator(OpenAPIProcessor):
         # type says would produce a model that accepts forbidden values. Log a
         # warning and fall back to ``Any`` so the payload is still accepted but
         # the looseness is visible.
-        if getattr(schema, 'not_', None) is not None:
+        if getattr(resolved, 'not_', None) is not None:
             logger.warning(
                 'OpenAPI ``not`` schema encountered for %s; falling back to '
                 'Any (Pydantic has no direct equivalent).',
@@ -1766,33 +1953,133 @@ class TypeGenerator(OpenAPIProcessor):
             )
             return self._make_any_type()
 
-        if schema.type == DataType.array:
+        const_type = self._const_type(resolved)
+        if const_type is not None:
+            return const_type
+
+        if resolved.type == DataType.array:
             type_ = self._create_array_type(
-                schema=schema, base_name=effective_base_name
+                schema=resolved, base_name=effective_base_name
             )
-        elif self._is_empty_schema(schema):
+        elif self._is_empty_schema(resolved):
             # An empty schema (``{}``) means "any value", not an object. Emit
             # ``Any`` so string/number/null/array elements are accepted; routing
             # it to ``_create_object_type`` would wrongly yield ``dict[str, Any]``.
             type_ = self._make_any_type()
-        elif schema.type == DataType.object or schema.type is None:
+        elif resolved.type == DataType.object or resolved.type is None:
             type_ = self._create_object_type(
-                schema, name=schema_name, base_name=effective_base_name
+                resolved,
+                name=schema_name,
+                base_name=effective_base_name,
+                fallback_name=fallback_name,
+                owner_ref=owner_ref,
             )
-        elif isinstance(schema.type, list) and (schema.properties or schema.allOf):
-            # OpenAPI 3.0 nullable object schema converted to type array by the
-            # spec adapter (e.g. ``nullable: true`` with no explicit ``type``
-            # becomes ``type: [null]``).  Treat as object and wrap nullable.
+        elif isinstance(resolved.type, list) and (
+            resolved.properties
+            or resolved.allOf
+            or (
+                (resolved.anyOf or resolved.oneOf)
+                and self._get_non_null_type(resolved) in (None, DataType.object)
+            )
+        ):
+            # OpenAPI 3.0 nullable object/composition schema converted to a
+            # type array by the spec adapter (``nullable: true`` with no
+            # explicit ``type`` becomes ``type: [null]``). Build the object or
+            # composition and wrap it nullable, rather than reading the type
+            # array alone (which would yield a bare ``None``).
             type_ = self._create_object_type(
-                schema, name=schema_name, base_name=effective_base_name
+                resolved,
+                name=schema_name,
+                base_name=effective_base_name,
+                fallback_name=fallback_name,
+                owner_ref=owner_ref,
             )
-            if self._is_nullable(schema):
+            if self._is_nullable(resolved):
                 type_ = self._make_nullable_type(type_)
+        elif self._is_structured_type_array(resolved):
+            type_ = self._type_array_to_type(
+                resolved, base_name=effective_base_name, field_name=field_name
+            )
         else:
             type_ = self._get_primitive_type_ast(
-                schema, base_name=effective_base_name, field_name=field_name
+                resolved, base_name=effective_base_name, field_name=field_name
             )
 
+        return type_
+
+    @staticmethod
+    def _const_type(schema: Schema) -> Type | None:
+        """``Literal[value]`` for a ``const`` schema, or ``None`` if there is none.
+
+        Only values ``Literal`` can spell are handled (str, int, bool, null);
+        a float or container ``const`` keeps its ordinary type.
+        """
+        if 'const' not in schema.model_fields_set:
+            return None
+        value = schema.const
+        annotation: ast.expr
+        if value is None:
+            annotation = ast.Constant(value=None)
+        elif isinstance(value, (str, int, bool)):
+            annotation = _subscript('Literal', ast.Constant(value=value))
+        else:
+            return None
+        type_ = Type(
+            None,
+            None,
+            annotation_ast=annotation,
+            implementation_ast=None,
+            type='primitive',
+        )
+        if value is not None:
+            type_.add_annotation_import('typing', 'Literal')
+        return type_
+
+    def _non_null_types(self, schema: Schema) -> list[DataType]:
+        assert isinstance(schema.type, list)
+        return [t for t in schema.type if t != DataType.null]
+
+    def _is_structured_type_array(self, schema: Schema) -> bool:
+        """True for a type array the primitive mapping cannot express alone.
+
+        That is several non-null types (``[string, integer]``) or an array or
+        object member (``[array, null]``); a plain ``[string, null]`` or an
+        enum stays on the primitive path.
+        """
+        if not isinstance(schema.type, list) or schema.enum:
+            return False
+        non_null = self._non_null_types(schema)
+        return len(non_null) > 1 or any(
+            t in (DataType.array, DataType.object) for t in non_null
+        )
+
+    def _type_array_to_type(
+        self, schema: Schema, base_name: str | None, field_name: str | None
+    ) -> Type:
+        """Union of the schema typed as each member of its ``type`` array."""
+        members = [
+            self._schema_to_type_uncached(
+                schema.model_copy(update={'type': member}), base_name, field_name
+            )
+            for member in self._non_null_types(schema)
+        ]
+        if len(members) == 1:
+            type_ = members[0]
+        else:
+            type_ = Type(
+                None,
+                None,
+                annotation_ast=_union_expr(
+                    [m.annotation_ast for m in members if m.annotation_ast is not None]
+                ),
+                implementation_ast=None,
+                type='primitive',
+            )
+            type_.copy_imports_from_sub_types(members)
+            for member in members:
+                type_.add_dependency(member)
+        if self._is_nullable(schema):
+            type_ = self._make_nullable_type(type_)
         return type_
 
     def get_sorted_types(self) -> list[Type]:
@@ -1815,7 +2102,9 @@ class TypeGenerator(OpenAPIProcessor):
 
             temp_mark.add(name)
 
-            for dep_name in type_.dependencies:
+            # Sorted: iterating the set directly would make the emitted model
+            # order depend on PYTHONHASHSEED.
+            for dep_name in sorted(type_.dependencies):
                 if dep_name in self.types:
                     visit(self.types[dep_name])
 

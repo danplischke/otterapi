@@ -40,7 +40,7 @@ from otterapi.codegen.ast_utils import (
     _class_def,
     _function_def,
     _name,
-    strip_optional,
+    list_item_type,
 )
 from otterapi.codegen.utils import to_attribute_name
 
@@ -378,11 +378,45 @@ def _module_imports_and_aliases(
     return stmts, alias_of
 
 
+def _assemble_clients_module(
+    *,
+    imports: Sequence[ast.stmt],
+    base_client_name: str,
+    module_imports: Sequence[ast.stmt],
+    type_checking_block: ast.If | None,
+    sync_class_name: str,
+    async_class_name: str,
+    classes: Sequence[ast.stmt],
+) -> tuple[list[ast.stmt], list[str]]:
+    """Assemble the shared ``_clients.py`` header, imports, ``__all__``, and classes."""
+    body: list[ast.stmt] = [
+        ast.ImportFrom(
+            module='__future__', names=[ast.alias(name='annotations')], level=0
+        ),
+    ]
+    body.extend(imports)
+    # Aliased relative imports the ImportCollector can't express.
+    body.append(
+        ast.ImportFrom(
+            module='client',
+            names=[ast.alias(name=base_client_name, asname='_BaseClient')],
+            level=1,
+        )
+    )
+    body.extend(module_imports)
+    if type_checking_block is not None:
+        body.append(type_checking_block)
+    body.append(_all(sorted([async_class_name, sync_class_name])))
+    body.extend(classes)
+    return body, [sync_class_name, async_class_name]
+
+
 def build_client_module_body(
     function_defs: list[ast.FunctionDef | ast.AsyncFunctionDef],
     resolver: TypeResolver,
     *,
     owner_of: Mapping[str, Endpoint] | None = None,
+    variant_of: Mapping[str, str] | None = None,
     sink_imports: Mapping[str, set[str]] | None = None,
     base_client_name: str,
     endpoints_module: str = 'endpoints',
@@ -399,6 +433,9 @@ def build_client_module_body(
         resolver: Type resolver, for model-name imports.
         owner_of: Function name -> the endpoint it was generated for (the
             sink's ``owners``); groups variant functions by endpoint.
+        variant_of: Optional map of function name -> structured variant role
+            recorded by :mod:`otterapi.codegen.emit` (``'fetch'``, ``'iterate'``,
+            ``'to_pandas'``, ...); preferred over suffix heuristics.
         sink_imports: The endpoint sink's collected imports, resolving every
             name the wrapped signatures reference.
         base_client_name: Name of the client class (in ``client.py``) both client
@@ -431,6 +468,7 @@ def build_client_module_body(
         is_async=False,
         alias_of=alias_of,
         owner_of=owner_of,
+        variant_of=variant_of,
         client_value=_name('self'),
         use_query=use_query,
     )
@@ -439,6 +477,7 @@ def build_client_module_body(
         is_async=True,
         alias_of=alias_of,
         owner_of=owner_of,
+        variant_of=variant_of,
         client_value=_name('self'),
         use_query=use_query,
     )
@@ -458,28 +497,15 @@ def build_client_module_body(
     sync_class = _class_def(sync_class_name, [_name('_BaseClient')], sync_body)
     async_class = _class_def(async_class_name, [_name('_BaseClient')], async_body)
 
-    body: list[ast.stmt] = [
-        ast.ImportFrom(
-            module='__future__', names=[ast.alias(name='annotations')], level=0
-        ),
-    ]
-    body.extend(imports)
-    # Aliased relative imports the ImportCollector can't express.
-    body.append(
-        ast.ImportFrom(
-            module='client',
-            names=[ast.alias(name=base_client_name, asname='_BaseClient')],
-            level=1,
-        )
+    return _assemble_clients_module(
+        imports=imports,
+        base_client_name=base_client_name,
+        module_imports=module_imports,
+        type_checking_block=type_checking_block,
+        sync_class_name=sync_class_name,
+        async_class_name=async_class_name,
+        classes=[sync_class, async_class],
     )
-    body.extend(module_imports)
-    if type_checking_block is not None:
-        body.append(type_checking_block)
-    body.append(_all(sorted([async_class_name, sync_class_name])))
-    body.append(sync_class)
-    body.append(async_class)
-
-    return body, [sync_class_name, async_class_name]
 
 
 # =============================================================================
@@ -595,19 +621,22 @@ def _variant_of(base_name: str) -> tuple[str, str]:
 
 
 def _family_of(
-    fn: ast.FunctionDef | ast.AsyncFunctionDef, owner_of: Mapping[str, Endpoint]
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    owner_of: Mapping[str, Endpoint],
+    variant_of: Mapping[str, str] | None = None,
 ) -> tuple[str, str]:
     """``(family, binding)`` for a generated function.
 
-    The family is the owning endpoint's core function name and the binding is
-    which variant of it this function is, read off the suffix *relative to that
-    core name* -- so an endpoint whose own name ends in ``_export`` or ``_iter``
-    is still a core function, not a stray variant of a family that does not
-    exist. A function without a recorded owner falls back to the plain suffix
-    heuristic.
+    Prefers the structured ``variant_of`` recorded by :mod:`otterapi.codegen.emit`
+    when present so variant grouping does not depend on name suffixes.  Falls
+    back to suffix matching relative to the owning endpoint's core name (or the
+    plain suffix heuristic when no owner is recorded).
     """
     base = _base_name(fn)
     owner = owner_of.get(fn.name)
+    if variant_of and fn.name in variant_of:
+        core = owner.sync_fn_name if owner is not None else base
+        return core, variant_of[fn.name]
     if owner is None:
         return _variant_of(base)
     core = owner.sync_fn_name
@@ -623,6 +652,7 @@ def _family_of(
 def _group_families(
     fns: list[ast.FunctionDef | ast.AsyncFunctionDef],
     owner_of: Mapping[str, Endpoint],
+    variant_of: Mapping[str, str] | None = None,
 ) -> dict[str, dict[str, dict[str, ast.FunctionDef | ast.AsyncFunctionDef]]]:
     """Group an endpoint's variant functions into families.
 
@@ -632,28 +662,15 @@ def _group_families(
         str, dict[str, dict[str, ast.FunctionDef | ast.AsyncFunctionDef]]
     ] = {}
     for fn in fns:
-        base, binding = _family_of(fn, owner_of)
+        base, binding = _family_of(fn, owner_of, variant_of)
         side = 'async' if isinstance(fn, ast.AsyncFunctionDef) else 'sync'
         families.setdefault(base, {'sync': {}, 'async': {}})[side][binding] = fn
     return families
 
 
 def _list_item_type(returns: ast.expr | None) -> ast.expr | None:
-    """Return ``X`` from a ``list[X]`` (or ``list[X] | None``) return annotation.
-
-    Sees through the optional wrapper an unwrapped, not-required envelope field
-    produces, so its ``Query`` keeps the item type instead of degrading to
-    ``Query[Any]``.
-    """
-    if returns is not None:
-        returns = strip_optional(returns)
-    if (
-        isinstance(returns, ast.Subscript)
-        and isinstance(returns.value, ast.Name)
-        and returns.value.id == 'list'
-    ):
-        return returns.slice
-    return None
+    """Return ``X`` from a ``list[X]`` (or ``list[X] | None``) return annotation."""
+    return list_item_type(returns)
 
 
 def _query_method(
@@ -764,6 +781,7 @@ def _endpoint_methods(
     is_async: bool,
     alias_of: Mapping[str, str],
     owner_of: Mapping[str, Endpoint],
+    variant_of: Mapping[str, str] | None = None,
     client_value: ast.expr,
     use_query: bool,
     method_name_of: Mapping[str, str] | None = None,
@@ -801,7 +819,7 @@ def _endpoint_methods(
 
     side = 'async' if is_async else 'sync'
     built: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
-    for family in _group_families(side_fns, owner_of).values():
+    for family in _group_families(side_fns, owner_of, variant_of).values():
         variants = family[side]
         core = variants.get('fetch')
         if core is not None and _list_item_type(core.returns) is not None:
@@ -857,6 +875,7 @@ def build_resource_client_module_body(
     resource_path_of: dict[str, tuple[str, ...]],
     *,
     owner_of: Mapping[str, Endpoint] | None = None,
+    variant_of: Mapping[str, str] | None = None,
     sink_imports: Mapping[str, set[str]] | None = None,
     base_client_name: str,
     endpoints_module: str = 'endpoints',
@@ -875,9 +894,9 @@ def build_resource_client_module_body(
     directly on the client. Methods keep their function's name unless
     ``method_name_of`` carries a name the spec declares (see
     :func:`_method_name`). ``module_of`` (split mode) routes each method to
-    its function's real module. ``owner_of`` and ``sink_imports`` are the
-    endpoint sink's ``owners`` and collected imports (see
-    :func:`build_client_module_body`).
+    its function's real module. ``owner_of``, ``variant_of``, and
+    ``sink_imports`` are the endpoint sink's ``owners``, structured ``variants``,
+    and collected imports (see :func:`build_client_module_body`).
     """
     owner_of = owner_of or {}
     resource_path_of = _sanitize_resource_paths(resource_path_of)
@@ -902,6 +921,7 @@ def build_resource_client_module_body(
             is_async=is_async,
             alias_of=alias_of,
             owner_of=owner_of,
+            variant_of=variant_of,
             client_value=client_value,
             use_query=use_query,
             method_name_of=method_name_of,
@@ -933,6 +953,7 @@ def build_resource_client_module_body(
             is_async=is_async,
             alias_of=alias_of,
             owner_of=owner_of,
+            variant_of=variant_of,
             client_value=_attr('self', '_client'),
             use_query=use_query,
             method_name_of=method_name_of,
@@ -995,25 +1016,12 @@ def build_resource_client_module_body(
 
     imports, type_checking_block = _build_imports(all_methods, resolver, sink_imports)
 
-    module_body: list[ast.stmt] = [
-        ast.ImportFrom(
-            module='__future__', names=[ast.alias(name='annotations')], level=0
-        ),
-    ]
-    module_body.extend(imports)
-    module_body.append(
-        ast.ImportFrom(
-            module='client',
-            names=[ast.alias(name=base_client_name, asname='_BaseClient')],
-            level=1,
-        )
+    return _assemble_clients_module(
+        imports=imports,
+        base_client_name=base_client_name,
+        module_imports=module_imports,
+        type_checking_block=type_checking_block,
+        sync_class_name=sync_class_name,
+        async_class_name=async_class_name,
+        classes=[*resource_classes, sync_client, async_client],
     )
-    module_body.extend(module_imports)
-    if type_checking_block is not None:
-        module_body.append(type_checking_block)
-    module_body.append(_all(sorted([async_class_name, sync_class_name])))
-    module_body.extend(resource_classes)
-    module_body.append(sync_client)
-    module_body.append(async_client)
-
-    return module_body, [sync_class_name, async_class_name]
