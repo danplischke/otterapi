@@ -311,6 +311,60 @@ class TestQueryParams:
         mod.search(filter={'k': 'v'}, client=rec.bind(mod.Client()))
         assert rec.query == 'filter%5Bk%5D=v'
 
+    def test_same_name_in_several_locations_keeps_each_style(self, tmp_path: Path):
+        """Styles are looked up per location, so a shared wire name cannot collide."""
+        array = {'type': 'array', 'items': {'type': 'string'}}
+        mod = _generate(
+            tmp_path,
+            _spec(
+                {
+                    '/items/{id}': {
+                        'get': {
+                            'operationId': 'getItem',
+                            'parameters': [
+                                {
+                                    'name': 'id',
+                                    'in': 'path',
+                                    'required': True,
+                                    'style': 'label',
+                                    'explode': False,
+                                    'schema': array,
+                                },
+                                {
+                                    'name': 'id',
+                                    'in': 'query',
+                                    'style': 'form',
+                                    'explode': False,
+                                    'schema': array,
+                                },
+                                {
+                                    'name': 'id',
+                                    'in': 'header',
+                                    'style': 'simple',
+                                    'explode': True,
+                                    'schema': {'type': 'object'},
+                                },
+                            ],
+                            'responses': _OK,
+                        }
+                    }
+                }
+            ),
+            'wire_style_per_location',
+        )
+        rec = Recorder()
+        # Python names are deduplicated in declaration order: path, query, header.
+        mod.get_item(
+            ['a', 'b'],
+            id_2=['c', 'd'],
+            id_3={'k': 'v', 'n': '1'},
+            client=rec.bind(mod.Client()),
+        )
+        assert rec.url.path == '/items/.a,b'
+        assert rec.query == 'id=c%2Cd'
+        assert rec.request is not None
+        assert rec.request.headers['id'] == 'k=v,n=1'
+
 
 # ---------------------------------------------------------------------------
 # Header parameters

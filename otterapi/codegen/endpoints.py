@@ -615,28 +615,37 @@ class ParameterASTBuilder:
     def build_param_styles(parameters: list[Parameter]) -> ast.Dict | None:
         """Build the ``param_styles`` mapping for non-default parameters.
 
+        The mapping is nested per location (``{'query': {name: (style,
+        explode)}}``) because OpenAPI only requires ``name`` to be unique
+        within a location: a query and a header parameter may share one.
+
         Returns ``None`` when every query, header, and cookie parameter uses
         its OpenAPI default style, so the common case emits no extra keyword.
         """
-        deviating = [
-            p
-            for p in parameters
-            if p.location in ('query', 'header', 'cookie') and not p.uses_default_style
-        ]
-        if not deviating:
+        by_location: dict[str, list[Parameter]] = {}
+        for p in parameters:
+            if p.location in ('query', 'header', 'cookie') and not p.uses_default_style:
+                by_location.setdefault(p.location, []).append(p)
+        if not by_location:
             return None
 
         return ast.Dict(
-            keys=[ast.Constant(value=p.name) for p in deviating],
+            keys=[ast.Constant(value=location) for location in by_location],
             values=[
-                ast.Tuple(
-                    elts=[
-                        ast.Constant(value=p.style),
-                        ast.Constant(value=p.explode),
+                ast.Dict(
+                    keys=[ast.Constant(value=p.name) for p in deviating],
+                    values=[
+                        ast.Tuple(
+                            elts=[
+                                ast.Constant(value=p.style),
+                                ast.Constant(value=p.explode),
+                            ],
+                            ctx=ast.Load(),
+                        )
+                        for p in deviating
                     ],
-                    ctx=ast.Load(),
                 )
-                for p in deviating
+                for deviating in by_location.values()
             ],
         )
 

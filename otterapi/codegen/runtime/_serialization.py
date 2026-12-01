@@ -90,6 +90,17 @@ _ARRAY_DELIMITERS = {
 }
 
 
+def _location_styles(styles: Any, location: str) -> Mapping[str, Any]:
+    """Return the ``{name: (style, explode)}`` overrides for one location.
+
+    *styles* is nested per location because a wire name is only unique within
+    its location: a query and a header parameter may both be called ``id``.
+    """
+    if not styles:
+        return {}
+    return styles.get(location) or {}
+
+
 def _scalar(value: Any) -> str:
     """Render a single scalar in its OpenAPI wire form."""
     # Enum first: a ``class Status(str, Enum)`` member is also a ``str``, and
@@ -200,21 +211,21 @@ def serialize_query_params(
         params: Raw parameter mapping from the endpoint call site, or None.
             Typed loosely because it arrives as a value out of the
             heterogeneous request dict that ``_before_request`` may rewrite.
-        styles: Optional ``{name: (style, explode)}`` overrides.  Parameters
-            absent from this mapping use the OpenAPI default of
-            ``('form', True)``.
+        styles: Optional ``{location: {name: (style, explode)}}`` overrides;
+            only the ``'query'`` entry is read.  Parameters absent from it use
+            the OpenAPI default of ``('form', True)``.
 
     Returns:
         The pairs to hand to httpx, or ``None`` when nothing is left to send.
     """
     if not params:
         return None
-    styles = styles or {}
+    query_styles = _location_styles(styles, 'query')
     pairs: list[tuple[str, str]] = []
     for name, value in params.items():
         if value is None or value is NOTSET:
             continue
-        style, explode = styles.get(name, DEFAULT_QUERY_STYLE)
+        style, explode = query_styles.get(name, DEFAULT_QUERY_STYLE)
         pairs.extend(_query_pairs(name, value, style, explode))
     return pairs or None
 
@@ -228,16 +239,17 @@ def serialize_headers(headers: Any, styles: Any = None) -> dict[str, str]:
     Args:
         headers: Raw header mapping, or None.  Typed loosely for the same
             reason as :func:`serialize_query_params`.
-        styles: Optional ``{name: (style, explode)}`` overrides.
+        styles: Optional ``{location: {name: (style, explode)}}`` overrides;
+            only the ``'header'`` entry is read.
     """
     if not headers:
         return {}
-    styles = styles or {}
+    header_styles = _location_styles(styles, 'header')
     rendered: dict[str, str] = {}
     for name, value in headers.items():
         if value is None or value is NOTSET:
             continue
-        style, explode = styles.get(name, ('simple', False))
+        style, explode = header_styles.get(name, ('simple', False))
         if style == 'json':
             mapping = _as_mapping(value)
             payload = mapping if mapping is not None else value
@@ -271,12 +283,12 @@ def serialize_cookies(cookies: Any, styles: Any = None) -> str | None:
     """
     if not cookies:
         return None
-    styles = styles or {}
+    cookie_styles = _location_styles(styles, 'cookie')
     pairs: list[str] = []
     for name, value in cookies.items():
         if value is None or value is NOTSET:
             continue
-        style, _explode = styles.get(name, ('form', True))
+        style, _explode = cookie_styles.get(name, ('form', True))
         # ``items`` are joined with literal commas (the form-style delimiter
         # for arrays and objects); each item is encoded on its own.
         if style == 'json':
