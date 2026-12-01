@@ -16,7 +16,8 @@ import httpx2
 import pytest
 
 from otterapi.codegen.auth import collect_auth_schemes
-from otterapi.config import AuthConfig
+from otterapi.codegen.codegen import Codegen
+from otterapi.config import AuthConfig, DocumentConfig
 from otterapi.tests.helpers import generate_package
 
 
@@ -225,6 +226,21 @@ class TestAuthConfig:
         monkeypatch.setenv('AUTH_ENV_API_KEY', 'from-env')
         request = _send(mod, mod.Client())
         assert request.headers['X-Key'] == 'from-env'
+
+    @pytest.mark.parametrize(
+        ('output', 'expected'),
+        [
+            ('./petstore_client', 'PETSTORE_CLIENT'),
+            ('out/my-api', 'MY_API'),
+            # '.' has no final path component, so the client class name is used.
+            ('.', 'PET_STORE_CLIENT'),
+        ],
+    )
+    def test_default_prefix_source(self, output: str, expected: str):
+        config = DocumentConfig(
+            source='api.yaml', output=output, client_class_name='PetStoreClient'
+        )
+        assert Codegen(config)._default_env_prefix() == expected
 
     def test_default_prefix_is_the_package_name(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
