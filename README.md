@@ -1345,12 +1345,18 @@ values, so it has no environment fallback at all.
 override or refresh whatever it set — useful for rotating an OAuth token:
 
 ```python
+from ._serialization import set_header
+
+
 class MyClient(Client):
     def _before_request(self, request):
         if self._token_expired():
-            request['headers']['Authorization'] = f'Bearer {self._refresh()}'
+            set_header(request['headers'], 'Authorization', f'Bearer {self._refresh()}')
         return request
 ```
+
+`set_header` replaces the header whatever its case, so a default
+`authorization` header is not sent alongside the new `Authorization`.
 
 Set `auth.enabled: false` to opt out entirely and wire authentication by hand
 in the user-owned `client.py`.

@@ -8,6 +8,7 @@ test here generates a client for one scheme type and drives it through an
 
 from __future__ import annotations
 
+import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -306,6 +307,28 @@ def test_before_request_hook_can_override_generated_auth(tmp_path: Path):
 
     request = _send(mod, Refreshing(bearer_auth='stale'))
     assert request.headers['Authorization'] == 'Bearer refreshed'
+
+
+def test_before_request_docstring_example_replaces_a_lowercase_header(
+    tmp_path: Path,
+):
+    """The documented hook must not send a second Authorization header."""
+    mod = _generate(tmp_path, _spec({}), 'auth_hook_doc')
+    example = textwrap.dedent(
+        mod.Client._before_request.__doc__.split('Example:', 1)[1]
+    )
+    namespace: dict[str, Any] = {'__package__': mod.__name__}
+    exec(example, namespace)
+
+    class Hooked(mod.Client):
+        _before_request = namespace['_before_request']
+
+        def token(self) -> str:
+            return 'fresh'
+
+    client = Hooked(headers={'authorization': 'Bearer default'})
+    request = _send(mod, client)
+    assert request.headers.get_list('Authorization') == ['Bearer fresh']
 
 
 class TestEnvVarNames:

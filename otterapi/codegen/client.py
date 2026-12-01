@@ -783,9 +783,15 @@ def _build_before_request_method() -> ast.FunctionDef:
         Returns:
             The request mapping to send (or None to use the original).
 
+        Set headers with ``set_header`` rather than ``request['headers'][name]``:
+        it replaces the header under whatever case it is already spelt in, so a
+        default ``authorization`` header is not sent alongside the new one.
+
         Example:
+            from ._serialization import set_header
+
             def _before_request(self, request):
-                request['headers']['Authorization'] = f'Bearer {self.token()}'
+                set_header(request['headers'], 'Authorization', f'Bearer {self.token()}')
                 return request
         """
 
@@ -847,9 +853,11 @@ def _build_async_before_request_method() -> ast.AsyncFunctionDef:
             The request mapping to send (or None to use the original).
 
         Example:
+            from ._serialization import set_header
+
             async def _async_before_request(self, request):
                 token = await self.refresh_token()
-                request['headers']['Authorization'] = f'Bearer {token}'
+                set_header(request['headers'], 'Authorization', f'Bearer {token}')
                 return request
         """
 
