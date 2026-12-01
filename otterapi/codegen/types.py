@@ -577,6 +577,8 @@ class TypeGenerator(OpenAPIProcessor):
     # that refs back to it would recurse forever; this tracks in-progress unions
     # so the re-entry can fall back to ``Any`` instead.
     _building_unions: set[str] = dataclasses.field(default_factory=set, init=False)
+    # Locations already warned about by _boolean_schema_to_type.
+    _warned_false_schemas: set[str] = dataclasses.field(default_factory=set, init=False)
     # ``$ref`` path -> name of the type generated for it (see schema_to_type).
     _ref_type_names: dict[str, str] = dataclasses.field(
         default_factory=dict, init=False
@@ -1348,9 +1350,7 @@ class TypeGenerator(OpenAPIProcessor):
 
             type_ = self.schema_to_type(
                 property_schema,
-                base_name=f'{base_name}.{property_name}'
-                if isinstance(property_schema, bool) and base_name
-                else base_name,
+                base_name=base_name,
                 field_name=property_name,
             )
             is_required = property_name in required_fields
@@ -1707,10 +1707,14 @@ class TypeGenerator(OpenAPIProcessor):
         """Map a JSON Schema boolean (`true` / `false`) to a Python type."""
         if value:
             return self._make_any_type()
-        logger.warning(
-            'Boolean `false` schema encountered for %s; falling back to Any.',
-            context,
-        )
+        # Every reference to a ``false`` component lands here with the same
+        # context (the component name); warn once per location, not per use.
+        if context not in self._warned_false_schemas:
+            self._warned_false_schemas.add(context)
+            logger.warning(
+                'Boolean `false` schema encountered for %s; falling back to Any.',
+                context,
+            )
         return self._make_any_type()
 
     def schema_to_type(

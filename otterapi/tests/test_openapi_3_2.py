@@ -251,6 +251,58 @@ class TestStrictParsing:
         assert bag.any_list == [1, 'two']
         assert 'Boolean `false` schema' in caplog.text
 
+    def test_false_schema_warns_once_per_component(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        ref = {'$ref': '#/components/schemas/RejectAll'}
+        spec = _doc(
+            '3.1.0',
+            servers=[{'url': 'https://api.example.com'}],
+            components={
+                'schemas': {
+                    'RejectAll': False,
+                    'A': {'type': 'object', 'properties': {'x': ref, 'y': ref}},
+                    'B': {
+                        'type': 'object',
+                        'properties': {'z': ref, 'inline': False},
+                    },
+                }
+            },
+            paths={
+                '/a': {
+                    'get': {
+                        'operationId': 'getA',
+                        'responses': {
+                            '200': {
+                                'description': 'ok',
+                                'content': {
+                                    'application/json': {
+                                        'schema': {
+                                            'anyOf': [
+                                                {'$ref': '#/components/schemas/A'},
+                                                {'$ref': '#/components/schemas/B'},
+                                            ]
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+        )
+        with caplog.at_level(logging.WARNING):
+            generate_package(tmp_path, 'false_once_pkg', spec)
+        warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if 'Boolean `false` schema' in r.getMessage()
+        ]
+        assert sorted(warnings) == [
+            'Boolean `false` schema encountered for B.inline; falling back to Any.',
+            'Boolean `false` schema encountered for RejectAll; falling back to Any.',
+        ]
+
 
 class TestUpgradeFrom31:
     def test_parsed_objects_carry_over(self):
