@@ -486,11 +486,15 @@ class OperationExtractor:
         style, explode = _resolve_param_serialization(param)
 
         if param.schema_ is not None:
-            param_type = self.typegen.schema_to_type(param.schema_, name=model_name)
+            param_type = self.typegen.schema_to_type(
+                param.schema_, fallback_name=model_name
+            )
         elif param.content:
             content_type, media = next(iter(param.content.items()))
             if media.schema_ is not None:
-                param_type = self.typegen.schema_to_type(media.schema_, name=model_name)
+                param_type = self.typegen.schema_to_type(
+                    media.schema_, fallback_name=model_name
+                )
             if is_json_media_type(content_type):
                 style, explode = 'json', False
 
@@ -541,7 +545,7 @@ class OperationExtractor:
             name_sanitized=sanitize_parameter_field_name(param.name),
             location='query',
             required=param.required or False,
-            type=self.typegen.schema_to_type(form_schema, name=model_name),
+            type=self.typegen.schema_to_type(form_schema, fallback_name=model_name),
             description=param.description,
             style='form',
             explode=True,

@@ -338,3 +338,119 @@ def test_refs_into_component_definitions_generate(tmp_path):
     order = pkg.models.Order.model_validate({'lines': [{'sku': 'a'}], 'status': 'open'})
     assert isinstance(order.lines[0], pkg.models.OrderOrderLine)
     assert order.lines[0].sku == 'a'
+
+
+def _returned_fields(tmp_path, package: str, spec: dict) -> dict[str, set[str]]:
+    """Map each generated endpoint to the field names of the model it returns."""
+    import importlib
+
+    from otterapi.tests.helpers import generate_package
+
+    generate_package(tmp_path, package, spec, base_url='https://x.test')
+    models = importlib.import_module(f'{package}.models')
+    endpoints = importlib.import_module(f'{package}.endpoints')
+    result = {}
+    for fn in endpoints.__all__:
+        if fn.startswith('async_'):
+            continue
+        annotation = getattr(endpoints, fn).__annotations__['return']
+        result[fn] = set(getattr(models, annotation).model_fields)
+    return result
+
+
+def _returning(*refs: str, params: dict | None = None) -> dict:
+    paths = {}
+    for i, ref in enumerate(refs):
+        op = {
+            'operationId': f'get{chr(ord("A") + i)}',
+            'responses': {
+                '200': {
+                    'description': 'ok',
+                    'content': {'application/json': {'schema': {'$ref': ref}}},
+                }
+            },
+        }
+        if params and i in params:
+            op['parameters'] = params[i]
+        paths[f'/{i}'] = {'get': op}
+    return paths
+
+
+def _obj(*props: str, **extra) -> dict:
+    return {
+        'type': 'object',
+        'properties': {p: {'type': 'string'} for p in props},
+        **extra,
+    }
+
+
+@pytest.mark.parametrize('nested_first', [True, False])
+def test_nested_pointer_model_does_not_take_a_component_name(tmp_path, nested_first):
+    """``Order/properties/lineItem`` and component ``OrderLineItem`` stay apart."""
+    nested = '#/components/schemas/Order/properties/lineItem'
+    component = '#/components/schemas/OrderLineItem'
+    refs = (nested, component) if nested_first else (component, nested)
+    spec = {
+        'openapi': '3.1.0',
+        'info': {'title': 'T', 'version': '1'},
+        'paths': _returning(*refs),
+        'components': {
+            'schemas': {
+                'OrderLineItem': _obj('sku'),
+                'Order': {
+                    'type': 'object',
+                    'properties': {'lineItem': _obj('qty')},
+                },
+            }
+        },
+    }
+    fields = _returned_fields(tmp_path, f'nested_{nested_first}', spec)
+    by_ref = dict(zip(refs, (fields['get_a'], fields['get_b'])))
+    assert by_ref == {nested: {'qty'}, component: {'sku'}}
+
+
+@pytest.mark.parametrize('nested_first', [True, False])
+def test_definition_named_like_a_component_stays_distinct(tmp_path, nested_first):
+    nested = '#/components/schemas/Order/definitions/Address'
+    component = '#/components/schemas/Address'
+    refs = (nested, component) if nested_first else (component, nested)
+    spec = {
+        'openapi': '3.1.0',
+        'info': {'title': 'T', 'version': '1'},
+        'paths': _returning(*refs),
+        'components': {
+            'schemas': {
+                'Address': _obj('street'),
+                'Order': _obj('id', definitions={'Address': _obj('zip')}),
+            }
+        },
+    }
+    fields = _returned_fields(tmp_path, f'defs_{nested_first}', spec)
+    by_ref = dict(zip(refs, (fields['get_a'], fields['get_b'])))
+    assert by_ref == {nested: {'zip'}, component: {'street'}}
+
+
+def test_component_keeps_its_name_over_a_parameter_model(tmp_path):
+    """An inline ``filter`` param on getA must not take ``GetAFilterParam``."""
+    import importlib
+
+    spec = {
+        'openapi': '3.1.0',
+        'info': {'title': 'T', 'version': '1'},
+        'paths': _returning(
+            '#/components/schemas/GetAFilterParam',
+            params={0: [{'name': 'filter', 'in': 'query', 'schema': _obj('q')}]},
+        ),
+        'components': {
+            'schemas': {
+                'GetAFilterParam': {
+                    'type': 'object',
+                    'properties': {'component': {'type': 'integer'}},
+                }
+            }
+        },
+    }
+    fields = _returned_fields(tmp_path, 'param_vs_component', spec)
+    assert fields == {'get_a': {'component'}}
+    models = importlib.import_module('param_vs_component.models')
+    assert set(models.GetAFilterParam.model_fields) == {'component'}

@@ -586,6 +586,10 @@ class TypeGenerator(OpenAPIProcessor):
     # that refs back to it would recurse forever; this tracks in-progress unions
     # so the re-entry can fall back to ``Any`` instead.
     _building_unions: set[str] = dataclasses.field(default_factory=set, init=False)
+    # Model name -> refs of the components owning it (see _component_names).
+    _component_name_owners: dict[str, set[str]] | None = dataclasses.field(
+        default=None, init=False
+    )
     # Locations already warned about by _boolean_schema_to_type.
     _warned_false_schemas: set[str] = dataclasses.field(default_factory=set, init=False)
     # ``$ref`` path -> name of the type generated for it (see schema_to_type).
@@ -1629,7 +1633,19 @@ class TypeGenerator(OpenAPIProcessor):
         schema: Schema | Reference,
         name: str | None = None,
         base_name: str | None = None,
+        fallback_name: str | None = None,
+        owner_ref: str | None = None,
     ) -> Type:
+        """Build the type for an object (or composition) schema.
+
+        ``name`` is the schema's own name (from its ``$ref`` or ``title``);
+        ``fallback_name`` is a caller-derived name (an inline parameter's
+        model) used only when the schema has none. ``owner_ref`` is the
+        ``$ref`` the schema was reached through, which decides whether it may
+        take a name reserved by a component (see ``_claim_name``).
+        """
+        if isinstance(schema, Reference):
+            owner_ref = schema.ref
         resolved, schema_name = self._resolve_reference(schema)
         if isinstance(resolved, bool):
             return self._boolean_schema_to_type(
@@ -1699,9 +1715,8 @@ class TypeGenerator(OpenAPIProcessor):
 
             return type_
 
-        if not (schema_name or name or resolved.title) and self._is_allof_alias(
-            resolved
-        ):
+        own_name = schema_name or name
+        if not (own_name or fallback_name) and self._is_allof_alias(resolved):
             # ``allOf: [$ref]`` is the usual way to decorate a reference (with a
             # description or ``nullable``); an anonymous wrapper subclass adds
             # nothing, so use the referenced type itself.
@@ -1710,8 +1725,44 @@ class TypeGenerator(OpenAPIProcessor):
             )
 
         return self._create_pydantic_model(
-            resolved, schema_name or name, base_name=base_name
+            resolved,
+            self._claim_name(own_name or fallback_name, owner_ref),
+            base_name=base_name,
         )
+
+    def _component_names(self) -> dict[str, set[str]]:
+        """Model name -> refs of the components that generate a model by that name.
+
+        A component is named after its ``title`` when it has one, else its key.
+        """
+        if self._component_name_owners is None:
+            owners: dict[str, set[str]] = {}
+            components = self.openapi.components if self.openapi else None
+            for key, schema in ((components and components.schemas) or {}).items():
+                if isinstance(schema, bool):
+                    continue
+                title = getattr(schema, 'title', None)
+                model_name = sanitize_identifier(title or key)
+                ref = f'#/components/schemas/{key}'
+                owners.setdefault(model_name, set()).add(ref)
+            self._component_name_owners = owners
+        return self._component_name_owners
+
+    def _claim_name(self, name: str | None, owner_ref: str | None) -> str | None:
+        """``name``, or a suffixed variant when a different component owns it.
+
+        Components keep their own names however late they are first
+        referenced; derived names (inline parameter models, schemas reached
+        through a nested JSON Pointer) yield to them with a numeric suffix.
+        """
+        reserved = self._component_names()
+        owners = reserved.get(name) if name else None
+        if not name or not owners or owner_ref in owners:
+            return name
+        counter = 1
+        while f'{name}{counter}' in reserved:
+            counter += 1
+        return f'{name}{counter}'
 
     @staticmethod
     def _is_allof_alias(schema: Schema) -> bool:
@@ -1742,7 +1793,9 @@ class TypeGenerator(OpenAPIProcessor):
         except (ValueError, SchemaReferenceError):
             return None
         title = getattr(resolved, 'title', None)
-        return sanitize_identifier(title) if title else ref_based
+        return self._claim_name(
+            sanitize_identifier(title) if title else ref_based, ref.ref
+        )
 
     def _boolean_schema_to_type(self, value: bool, context: str) -> Type:
         """Map a JSON Schema boolean (`true` / `false`) to a Python type."""
@@ -1763,18 +1816,20 @@ class TypeGenerator(OpenAPIProcessor):
         schema: Schema | Reference | bool,
         base_name: str | None = None,
         field_name: str | None = None,
-        name: str | None = None,
+        fallback_name: str | None = None,
     ) -> Type:
         """Map ``schema`` to a Python type.
 
-        ``name`` names the model an inline, untitled object schema becomes;
+        ``fallback_name`` names the model an inline, untitled object schema becomes;
         without it the model is called ``UnnamedModel`` (numbered on reuse).
         """
         if isinstance(schema, bool):
             context = '.'.join(part for part in (base_name, field_name) if part)
             return self._boolean_schema_to_type(schema, context=context or '<inline>')
         if not isinstance(schema, Reference):
-            return self._schema_to_type_uncached(schema, base_name, field_name, name)
+            return self._schema_to_type_uncached(
+                schema, base_name, field_name, fallback_name
+            )
 
         # A ``$ref`` is cached by its own path: the generated model can be named
         # after the schema's ``title`` rather than its component key (Stripe:
@@ -1791,14 +1846,6 @@ class TypeGenerator(OpenAPIProcessor):
         aliased = self._alias_to_type(schema, base_name, field_name)
         if aliased is not None:
             return aliased
-
-        sanitized_ref_name = sanitize_identifier(ref.split('/')[-1])
-        if sanitized_ref_name in self.types:
-            # If the cached type is still being built, this is a cycle;
-            # mark the whole in-progress chain that just closed.
-            if sanitized_ref_name in self._building:
-                self._cyclic.update(self._building)
-            return self.types[sanitized_ref_name]
 
         # Re-entry while this very ref is still being built (a recursive
         # schema): break on its own placeholder, registered under the name the
@@ -1857,13 +1904,14 @@ class TypeGenerator(OpenAPIProcessor):
         schema: Schema | Reference,
         base_name: str | None = None,
         field_name: str | None = None,
-        name: str | None = None,
+        fallback_name: str | None = None,
     ) -> Type:
         resolved, schema_name = self._resolve_reference(schema)
         if isinstance(resolved, bool):
             return self._boolean_schema_to_type(
                 resolved, context=schema_name or base_name or field_name or '<inline>'
             )
+        owner_ref = schema.ref if isinstance(schema, Reference) else None
 
         # Use schema_name (from $ref) as base_name for nested types if available
         # This ensures enums inside Pet get names like "PetStatus" not "addPetRequestBodyStatus"
@@ -1897,7 +1945,11 @@ class TypeGenerator(OpenAPIProcessor):
             type_ = self._make_any_type()
         elif resolved.type == DataType.object or resolved.type is None:
             type_ = self._create_object_type(
-                resolved, name=schema_name or name, base_name=effective_base_name
+                resolved,
+                name=schema_name,
+                base_name=effective_base_name,
+                fallback_name=fallback_name,
+                owner_ref=owner_ref,
             )
         elif isinstance(resolved.type, list) and (
             resolved.properties
@@ -1913,7 +1965,11 @@ class TypeGenerator(OpenAPIProcessor):
             # composition and wrap it nullable, rather than reading the type
             # array alone (which would yield a bare ``None``).
             type_ = self._create_object_type(
-                resolved, name=schema_name or name, base_name=effective_base_name
+                resolved,
+                name=schema_name,
+                base_name=effective_base_name,
+                fallback_name=fallback_name,
+                owner_ref=owner_ref,
             )
             if self._is_nullable(resolved):
                 type_ = self._make_nullable_type(type_)
