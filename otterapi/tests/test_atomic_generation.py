@@ -303,3 +303,46 @@ class TestUnresolvableServers:
 
         with pytest.raises(Exception, match=r'-b/--base-url'):
             _generate(spec_file, tmp_path / 'client')
+
+
+class TestOutputErrors:
+    def test_module_writer_wraps_os_errors(self, tmp_path: Path):
+        from otterapi.codegen.utils import ModuleWriter
+        from otterapi.exceptions import OutputError
+
+        blocker = tmp_path / 'blocker'
+        blocker.write_text('', encoding='utf-8')
+        target = blocker / 'pkg' / 'models.py'
+        with pytest.raises(OutputError) as exc:
+            ModuleWriter(format_code=False).write([ast.Pass()], target)
+        assert exc.value.output_path == str(target)
+        assert isinstance(exc.value.__cause__, OSError)
+
+    def test_unwritable_output_directory_is_an_output_error(self, tmp_path: Path):
+        from otterapi.exceptions import OutputError
+
+        spec = tmp_path / 'spec.yaml'
+        spec.write_text(yaml.safe_dump(VALID_SPEC), encoding='utf-8')
+        blocker = tmp_path / 'blocker'
+        blocker.write_text('', encoding='utf-8')
+        with pytest.raises(OutputError) as exc:
+            generate(spec, blocker / 'client', format_output=False)
+        assert str(blocker / 'client') in str(exc.value)
+        assert isinstance(exc.value.__cause__, OSError)
+
+    def test_failure_writing_a_later_file_is_an_output_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from otterapi.exceptions import OutputError
+
+        def refuse(self, *args, **kwargs):
+            raise PermissionError(13, 'Permission denied', str(self))
+
+        # py.typed is written with touch(), not through ModuleWriter.
+        monkeypatch.setattr(Path, 'touch', refuse)
+        out = tmp_path / 'client'
+        with pytest.raises(OutputError) as exc:
+            generate(VALID_SPEC, out, format_output=False)
+        assert exc.value.output_path == str(out / 'py.typed')
+        assert isinstance(exc.value.__cause__, PermissionError)
+        assert not out.exists()  # still rolled back
