@@ -328,7 +328,8 @@ class TestOutputErrors:
         blocker.write_text('', encoding='utf-8')
         with pytest.raises(OutputError) as exc:
             generate(spec, blocker / 'client', format_output=False)
-        assert exc.value.output_path == str(blocker / 'client')
+        # Which path the OS blames (blocker or blocker/client) differs by platform.
+        assert str(exc.value.output_path).startswith(str(blocker))
         assert isinstance(exc.value.__cause__, OSError)
 
     def test_failure_writing_a_later_file_is_an_output_error(
