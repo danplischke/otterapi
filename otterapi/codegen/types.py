@@ -524,6 +524,15 @@ def _schema_constraints_to_field_kwargs(schema: 'Schema') -> list[ast.keyword]:
     return kwargs
 
 
+def _is_enum(type_: Type) -> bool:
+    """True for a generated ``Enum``/``StrEnum`` class (also tagged ``'model'``)."""
+    impl = type_.implementation_ast
+    return isinstance(impl, ast.ClassDef) and any(
+        isinstance(base, ast.Name) and base.id in ('Enum', 'StrEnum')
+        for base in impl.bases
+    )
+
+
 def _iter_schemas(root: Any) -> Iterator[Schema]:
     """Yield every ``Schema`` reachable from ``root`` (an OpenAPI document).
 
@@ -1166,6 +1175,13 @@ class TypeGenerator(OpenAPIProcessor):
                         base_schema, context=f'{base_name or "<inline>"}.allOf'
                     )
                 continue
+            if isinstance(base_schema, Reference):
+                # Reuse the model a $ref already built: rebuilding it can type
+                # its fields differently and register a renamed duplicate.
+                cached = self.schema_to_type(base_schema, base_name=base_name)
+                if cached.type == 'model' and cached.name and not _is_enum(cached):
+                    bases.append(cached)
+                    continue
             bases.append(
                 self._create_object_type(schema=base_schema, base_name=base_name)
             )
