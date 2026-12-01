@@ -255,22 +255,29 @@ def build_auth_init_body(
 
 
 def _credential_stmts(scheme: AuthScheme) -> list[ast.stmt]:
-    """Build the statements that attach one scheme's credential to a request."""
+    """Build the statements that attach one scheme's credential to a request.
+
+    Headers go through the ``set_header``/``add_cookie`` runtime helpers so a
+    default header spelt in another case is replaced or merged into rather
+    than sent alongside.
+    """
     attr = _attr('self', scheme.python_name)
+    headers = ast.Subscript(
+        value=_name('request'), slice=ast.Constant(value='headers'), ctx=ast.Load()
+    )
+
+    def _set_header(name: str, value: ast.expr) -> ast.stmt:
+        return ast.Expr(
+            value=_call(
+                _name('set_header'), args=[headers, ast.Constant(value=name), value]
+            )
+        )
 
     if scheme.kind == 'bearer':
-        # request['headers']['Authorization'] = f'Bearer {self.<name>}'
+        # set_header(request['headers'], 'Authorization', f'Bearer {self.<name>}')
         return [
-            _assign(
-                ast.Subscript(
-                    value=ast.Subscript(
-                        value=_name('request'),
-                        slice=ast.Constant(value='headers'),
-                        ctx=ast.Load(),
-                    ),
-                    slice=ast.Constant(value='Authorization'),
-                    ctx=ast.Store(),
-                ),
+            _set_header(
+                'Authorization',
                 ast.JoinedStr(
                     values=[
                         ast.Constant(value='Bearer '),
@@ -282,7 +289,7 @@ def _credential_stmts(scheme: AuthScheme) -> list[ast.stmt]:
 
     if scheme.kind == 'basic':
         # token = b64encode(f'{u}:{p}'.encode()).decode()
-        # request['headers']['Authorization'] = f'Basic {token}'
+        # set_header(request['headers'], 'Authorization', f'Basic {token}')
         joined = ast.JoinedStr(
             values=[
                 ast.FormattedValue(
@@ -308,16 +315,8 @@ def _credential_stmts(scheme: AuthScheme) -> list[ast.stmt]:
         )
         return [
             _assign(_name('_basic'), encoded),
-            _assign(
-                ast.Subscript(
-                    value=ast.Subscript(
-                        value=_name('request'),
-                        slice=ast.Constant(value='headers'),
-                        ctx=ast.Load(),
-                    ),
-                    slice=ast.Constant(value='Authorization'),
-                    ctx=ast.Store(),
-                ),
+            _set_header(
+                'Authorization',
                 ast.JoinedStr(
                     values=[
                         ast.Constant(value='Basic '),
@@ -328,66 +327,19 @@ def _credential_stmts(scheme: AuthScheme) -> list[ast.stmt]:
         ]
 
     if scheme.kind == 'header':
-        return [
-            _assign(
-                ast.Subscript(
-                    value=ast.Subscript(
-                        value=_name('request'),
-                        slice=ast.Constant(value='headers'),
-                        ctx=ast.Load(),
-                    ),
-                    slice=ast.Constant(value=scheme.wire_name),
-                    ctx=ast.Store(),
-                ),
-                attr,
-            )
-        ]
+        assert scheme.wire_name is not None
+        return [_set_header(scheme.wire_name, attr)]
 
     if scheme.kind == 'cookie':
-        # request['headers']['Cookie'] = '<name>=<value>', appended to any
-        # cookie header already present.
-        existing = _call(
-            _attr(
-                ast.Subscript(
-                    value=_name('request'),
-                    slice=ast.Constant(value='headers'),
-                    ctx=ast.Load(),
-                ),
-                'get',
-            ),
-            args=[ast.Constant(value='Cookie'), ast.Constant(value='')],
-        )
+        # add_cookie(request['headers'], f'<name>={self.<name>}'), appended to
+        # any cookie header already present.
         cookie = ast.JoinedStr(
             values=[
                 ast.Constant(value=f'{scheme.wire_name}='),
                 ast.FormattedValue(value=attr, conversion=-1),
             ]
         )
-        return [
-            _assign(_name('_cookie'), existing),
-            _assign(
-                ast.Subscript(
-                    value=ast.Subscript(
-                        value=_name('request'),
-                        slice=ast.Constant(value='headers'),
-                        ctx=ast.Load(),
-                    ),
-                    slice=ast.Constant(value='Cookie'),
-                    ctx=ast.Store(),
-                ),
-                ast.IfExp(
-                    test=_name('_cookie'),
-                    body=ast.JoinedStr(
-                        values=[
-                            ast.FormattedValue(value=_name('_cookie'), conversion=-1),
-                            ast.Constant(value='; '),
-                            *cookie.values,
-                        ]
-                    ),
-                    orelse=cookie,
-                ),
-            ),
-        ]
+        return [ast.Expr(value=_call(_name('add_cookie'), args=[headers, cookie]))]
 
     # query: request['params'] = {**(request['params'] or {}), '<name>': value}
     return [
@@ -448,6 +400,10 @@ def build_apply_auth_method(
     for scheme in schemes:
         if scheme.kind == 'basic':
             imports.setdefault('base64', set()).add('b64encode')
+        if scheme.kind == 'cookie':
+            imports.setdefault('._serialization', set()).add('add_cookie')
+        elif scheme.kind in ('bearer', 'basic', 'header'):
+            imports.setdefault('._serialization', set()).add('set_header')
         body.append(
             ast.If(
                 test=ast.Compare(

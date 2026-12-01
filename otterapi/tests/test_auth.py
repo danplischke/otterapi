@@ -119,6 +119,26 @@ class TestApiKeySchemes:
         request = _send(mod, mod.Client(session='abc'))
         assert request.headers['Cookie'] == 'sid=abc'
 
+    def test_cookie_api_key_merges_a_lowercase_default_cookie(self, tmp_path: Path):
+        """Header names are case-insensitive: one ``Cookie`` line, not two."""
+        mod = _generate(
+            tmp_path,
+            _spec({'session': {'type': 'apiKey', 'name': 'sid', 'in': 'cookie'}}),
+            'auth_cookie_merge',
+        )
+        client = mod.Client(session='abc', headers={'cookie': 'theme=dark'})
+        request = _send(mod, client)
+        assert request.headers.get_list('Cookie') == ['theme=dark; sid=abc']
+
+    def test_header_api_key_replaces_a_differently_cased_default(self, tmp_path: Path):
+        mod = _generate(
+            tmp_path,
+            _spec({'api_key': {'type': 'apiKey', 'name': 'X-Key', 'in': 'header'}}),
+            'auth_hdr_case',
+        )
+        client = mod.Client(api_key='secret', headers={'x-key': 'stale'})
+        assert _send(mod, client).headers.get_list('X-Key') == ['secret']
+
     def test_unset_credential_is_not_sent(self, tmp_path: Path):
         mod = _generate(
             tmp_path,

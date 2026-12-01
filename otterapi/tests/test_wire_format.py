@@ -893,6 +893,16 @@ class TestCookieAndContentParameters:
         assert rec2.request is not None
         assert rec2.request.headers.get('cookie') == 'existing=1; session_id=xyz'
 
+        # Cookie headers spelt in different cases (a default plus a per-call
+        # one) fold into the single ``; ``-joined line RFC 6265 allows.
+        rec_case = Recorder()
+        mixed = rec_case.bind(mod.Client(headers={'cookie': 'a=1'}))
+        mod.get_profile('xyz', client=mixed, headers={'Cookie': 'b=2'})
+        assert rec_case.request is not None
+        assert rec_case.request.headers.get_list('cookie') == [
+            'a=1; b=2; session_id=xyz'
+        ]
+
         # Cookies in the caller's httpx cookie jar still go out alongside the
         # cookie parameters (an explicit Cookie header would make httpx skip
         # the jar), on both the sync and the async path.
