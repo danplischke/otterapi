@@ -251,6 +251,82 @@ class TestStrictParsing:
         assert bag.any_list == [1, 'two']
         assert 'Boolean `false` schema' in caplog.text
 
+    @pytest.mark.parametrize('version', ['3.1.0', '3.2.0'])
+    def test_draft07_definitions_keyword(self, version):
+        """Draft-07 ``definitions`` is accepted alongside ``$defs`` (codat, #61)."""
+        doc = _parse(
+            _doc(
+                version,
+                components={
+                    'schemas': {
+                        'Order': {
+                            'type': 'object',
+                            'properties': {
+                                'line': {
+                                    '$ref': '#/components/schemas/Order/definitions/line'
+                                }
+                            },
+                            'definitions': {'line': {'type': 'string'}},
+                        }
+                    }
+                },
+            )
+        )
+        definitions = doc.components.schemas['Order'].definitions
+        assert definitions['line'].type.value == 'string'
+
+    def test_false_schema_warns_once_per_component(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        ref = {'$ref': '#/components/schemas/RejectAll'}
+        spec = _doc(
+            '3.1.0',
+            servers=[{'url': 'https://api.example.com'}],
+            components={
+                'schemas': {
+                    'RejectAll': False,
+                    'A': {'type': 'object', 'properties': {'x': ref, 'y': ref}},
+                    'B': {
+                        'type': 'object',
+                        'properties': {'z': ref, 'inline': False},
+                    },
+                }
+            },
+            paths={
+                '/a': {
+                    'get': {
+                        'operationId': 'getA',
+                        'responses': {
+                            '200': {
+                                'description': 'ok',
+                                'content': {
+                                    'application/json': {
+                                        'schema': {
+                                            'anyOf': [
+                                                {'$ref': '#/components/schemas/A'},
+                                                {'$ref': '#/components/schemas/B'},
+                                            ]
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+        )
+        with caplog.at_level(logging.WARNING):
+            generate_package(tmp_path, 'false_once_pkg', spec)
+        warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if 'Boolean `false` schema' in r.getMessage()
+        ]
+        assert sorted(warnings) == [
+            'Boolean `false` schema encountered for B.inline; falling back to Any.',
+            'Boolean `false` schema encountered for RejectAll; falling back to Any.',
+        ]
+
 
 class TestUpgradeFrom31:
     def test_parsed_objects_carry_over(self):
@@ -370,7 +446,9 @@ class TestGeneratedClient:
 
     def test_query_method(self, recorded):
         pkg, client, requests, _ = recorded
-        body = pkg.searchItemsRequestBodyUnnamedModel(q='cats')
+        # The querystring parameter's model no longer takes the bare
+        # ``UnnamedModel`` slot (it is ``FilterItemsFilterParam``).
+        body = pkg.UnnamedModel(q='cats')
         assert pkg.search_items(body=body, client=client) == ['a']
         assert requests[-1].method == 'QUERY'
         assert json.loads(requests[-1].content) == {'q': 'cats'}
@@ -384,6 +462,7 @@ class TestGeneratedClient:
         pkg, client, requests, _ = recorded
         pkg.filter_items(filter={'color': 'red', 'size': 3}, client=client)
         assert requests[-1].url.query == b'color=red&size=3'
+        assert pkg.FilterItemsFilterParam(color='red').color == 'red'
 
     def test_other_querystring_content_is_skipped_with_a_warning(self, recorded):
         pkg, client, requests, log = recorded

@@ -251,3 +251,25 @@ def test_nullable_string_enum_type_array_generates_str_enum_base():
     # test is the `StrEnum` base emitted for a nullable (type-array) string
     # enum, so assert on the base list rather than the exact class name.
     assert 'class NullableStatusEnum(StrEnum):' in enum_source
+
+
+def _annotation(schema: dict) -> str:
+    type_ = _typegen().schema_to_type(Schema.model_validate(schema))
+    assert type_.annotation_ast is not None
+    return _unparse(type_.annotation_ast)
+
+
+def test_const_emits_a_literal():
+    assert _annotation({'const': 'x'}) == "Literal['x']"
+    assert _annotation({'type': 'integer', 'const': 3}) == 'Literal[3]'
+    assert _annotation({'type': 'boolean', 'const': True}) == 'Literal[True]'
+
+
+def test_type_array_keeps_every_member():
+    assert (
+        _annotation({'type': ['array', 'null'], 'items': {'type': 'string'}})
+        == 'list[str] | None'
+    )
+    assert _annotation({'type': ['string', 'integer']}) == 'str | int'
+    assert _annotation({'type': ['string', 'integer', 'null']}) == 'str | int | None'
+    assert _annotation({'type': ['string', 'null']}) == 'str | None'

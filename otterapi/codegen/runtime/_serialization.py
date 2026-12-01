@@ -32,13 +32,16 @@ from uuid import UUID
 __all__ = [
     'NOTSET',
     'NotSet',
+    'add_cookie',
     'attach_cookies',
     'build_multipart_body',
     'build_request_body',
+    'dump_json_body',
     'format_path_param',
     'serialize_cookies',
     'serialize_headers',
     'serialize_query_params',
+    'set_header',
 ]
 
 # Control characters other than HTAB, which RFC 9110 allows in field values.
@@ -333,13 +336,39 @@ def attach_cookies(request: Any, cookie_header: str | None) -> Any:
     Runs after ``client.build_request()``, which has already added the
     client's cookie-jar cookies (or kept an explicit ``Cookie`` header set via
     default headers, auth or ``_before_request``), so those are preserved.
+    Header names are case-insensitive, so ``cookie`` and ``Cookie`` entries
+    are folded into the single ``Cookie`` line RFC 6265 allows, joined with
+    ``; `` (``Headers.get`` would join them with a comma).
     """
+    existing = [value for value in request.headers.get_list('Cookie') if value]
     if cookie_header:
-        existing = request.headers.get('Cookie')
-        request.headers['Cookie'] = (
-            f'{existing}; {cookie_header}' if existing else cookie_header
-        )
+        existing.append(cookie_header)
+    if len(existing) > 1 or cookie_header:
+        request.headers['Cookie'] = '; '.join(existing)
     return request
+
+
+def _pop_header(headers: dict[str, Any], name: str) -> list[Any]:
+    """Remove every spelling of ``name`` from ``headers``; return their values."""
+    lowered = name.lower()
+    keys = [key for key in headers if key.lower() == lowered]
+    return [headers.pop(key) for key in keys]
+
+
+def set_header(headers: dict[str, Any], name: str, value: str) -> None:
+    """Set a header, replacing it under whatever case it is already spelt in.
+
+    A plain ``headers[name] = value`` would leave an ``x-key`` default beside
+    a new ``X-Key``, and both would go on the wire.
+    """
+    _pop_header(headers, name)
+    headers[name] = value
+
+
+def add_cookie(headers: dict[str, Any], cookie: str) -> None:
+    """Append ``name=value`` to the ``Cookie`` header, whatever its case."""
+    existing = [value for value in _pop_header(headers, 'Cookie') if value]
+    headers['Cookie'] = '; '.join([*existing, cookie])
 
 
 def build_request_body(
@@ -375,6 +404,30 @@ def build_request_body(
     return model.model_validate(supplied).model_dump(
         mode='json', by_alias=True, exclude_unset=exclude_unset
     )
+
+
+def dump_json_body(value: Any, *, exclude_unset: bool = True) -> Any:
+    """Render a JSON request body that is not a single model as JSON data.
+
+    A ``oneOf``/``anyOf`` body is annotated as a union of models and an array
+    body as a list of them; neither has a ``model_dump`` of its own, and
+    ``json=`` cannot encode a model instance. Models anywhere in the value are
+    dumped the way a single-model body is, and the scalars ``json`` rejects
+    (datetimes, enums, UUIDs, decimals) get their wire form.
+    """
+    dump = getattr(value, 'model_dump', None)
+    if callable(dump):
+        return dump(mode='json', by_alias=True, exclude_unset=exclude_unset)
+    if isinstance(value, Mapping):
+        return {
+            key: dump_json_body(item, exclude_unset=exclude_unset)
+            for key, item in value.items()
+        }
+    if _is_sequence(value):
+        return [dump_json_body(item, exclude_unset=exclude_unset) for item in value]
+    if isinstance(value, (Enum, date, time, Decimal, UUID)):
+        return _json_default(value)
+    return value
 
 
 def _json_default(value: Any) -> Any:

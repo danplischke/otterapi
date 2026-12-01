@@ -103,6 +103,12 @@ class BaseAPIError(Exception):
             body=body,
         )
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        # The default reduce re-calls ``__init__`` with ``self.args`` only,
+        # which the keyword-only arguments reject; rebuild without ``__init__``
+        # and restore the attributes from ``__dict__`` instead.
+        return (type(self).__new__, (type(self), *self.args), self.__dict__)
+
     def __str__(self) -> str:
         return self.args[0]
 

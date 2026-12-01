@@ -586,6 +586,48 @@ class TestRequestBody:
         mod.place_order(body=mod.models.Order(id=3), client=rec.bind(mod.Client()))
         assert rec.body == '{"id":3}'
 
+    @pytest.mark.parametrize('keyword', ['oneOf', 'anyOf'])
+    def test_union_body_sends_the_model(self, tmp_path: Path, keyword: str):
+        """A oneOf/anyOf body is a union annotation, not a model with model_dump()."""
+        pet = {
+            'type': 'object',
+            'properties': {
+                'name': {'type': 'string'},
+                'born': {'type': 'string', 'format': 'date-time'},
+            },
+        }
+        spec = _spec(
+            {
+                '/pets': {
+                    'post': {
+                        'operationId': 'addPet',
+                        'requestBody': {
+                            'required': True,
+                            'content': {
+                                'application/json': {
+                                    'schema': {
+                                        keyword: [
+                                            {'$ref': '#/components/schemas/Cat'},
+                                            {'$ref': '#/components/schemas/Dog'},
+                                        ]
+                                    }
+                                }
+                            },
+                        },
+                        'responses': _OK,
+                    }
+                }
+            },
+            {'Cat': pet, 'Dog': {**pet, 'required': ['name']}},
+        )
+        mod = _generate(tmp_path, spec, f'wire_body_{keyword.lower()}')
+        rec = Recorder()
+        mod.add_pet(
+            mod.models.Dog(name='Rex', born=datetime.datetime(2024, 1, 2)),
+            client=rec.bind(mod.Client()),
+        )
+        assert json.loads(rec.body) == {'name': 'Rex', 'born': '2024-01-02T00:00:00'}
+
 
 def _multipart_spec() -> dict:
     return _spec(
@@ -904,6 +946,16 @@ class TestCookieAndContentParameters:
         mod.get_profile('xyz', client=client_with_cookie)
         assert rec2.request is not None
         assert rec2.request.headers.get('cookie') == 'existing=1; session_id=xyz'
+
+        # Cookie headers spelt in different cases (a default plus a per-call
+        # one) fold into the single ``; ``-joined line RFC 6265 allows.
+        rec_case = Recorder()
+        mixed = rec_case.bind(mod.Client(headers={'cookie': 'a=1'}))
+        mod.get_profile('xyz', client=mixed, headers={'Cookie': 'b=2'})
+        assert rec_case.request is not None
+        assert rec_case.request.headers.get_list('cookie') == [
+            'a=1; b=2; session_id=xyz'
+        ]
 
         # Cookies in the caller's httpx cookie jar still go out alongside the
         # cookie parameters (an explicit Cookie header would make httpx skip

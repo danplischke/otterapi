@@ -360,6 +360,8 @@ class Schema(LenientRefModel):
     vocabulary: dict[str, bool] | None = Field(None, alias='$vocabulary')
     comment: str | None = Field(None, alias='$comment')
     defs: dict[str, Schema | Reference | bool] | None = Field(None, alias='$defs')
+    # Draft-07 predecessor of ``$defs``; still common in 3.1 specs (codat).
+    definitions: dict[str, Schema | Reference | bool] | None = None
 
     # Validation vocabulary
     title: str | None = None

@@ -15,6 +15,7 @@ from typing import Any, Literal, cast
 
 from otterapi.codegen._openapi_adapter import OpenAPIAdapter
 from otterapi.codegen.ast_utils import HTTP_MODULE, _name, _union_expr
+from otterapi.codegen.naming import path_based_name
 from otterapi.codegen.schema import SchemaResolver
 from otterapi.codegen.types import (
     BodyField,
@@ -25,13 +26,18 @@ from otterapi.codegen.types import (
     Type,
     TypeGenerator,
 )
-from otterapi.codegen.utils import sanitize_identifier, sanitize_parameter_field_name
+from otterapi.codegen.utils import (
+    capitalize,
+    sanitize_identifier,
+    sanitize_parameter_field_name,
+)
 from otterapi.config import DocumentConfig
 from otterapi.exceptions import ConfigurationError
 from otterapi.openapi.constants import MediaType, base_media_type, is_json_media_type
 from otterapi.openapi.v3_2.v3_2 import (
     Operation,
     Parameter as OpenAPIParameter,
+    Reference,
 )
 
 logger = logging.getLogger(__name__)
@@ -111,6 +117,24 @@ def _disambiguate_flattened_fields(
             suffix += 1
         field.name = candidate
         taken.add(candidate)
+
+
+def _pascal(name: str) -> str:
+    return capitalize(sanitize_identifier(name, escape_keywords=False))
+
+
+def _parameter_model_name(param_or_ref: Any, owner: str, param_name: str) -> str:
+    """Model name for a parameter's inline object schema.
+
+    Derived from the parameter itself rather than the order schemas are met
+    in, so adding a schema never renames another: ``{Owner}{Param}Param``,
+    where the owner is the operation's function name (or the path, for a
+    path-level parameter), or ``{Component}Param`` for a
+    ``#/components/parameters`` reference shared between operations.
+    """
+    if isinstance(param_or_ref, Reference):
+        return f'{_pascal(param_or_ref.ref.rsplit("/", 1)[-1])}Param'
+    return f'{_pascal(owner)}{_pascal(param_name)}Param'
 
 
 class OperationExtractor:
@@ -306,7 +330,11 @@ class OperationExtractor:
             return response_list, self._create_response_union(all_types)
 
     def _extract_operation_parameters(
-        self, operation: Operation, path_item_parameters: list | None = None
+        self,
+        operation: Operation,
+        path_item_parameters: list | None = None,
+        fn_name: str | None = None,
+        path: str = '',
     ) -> list[Parameter]:
         """Extract path, query, header, and cookie parameters from an operation.
 
@@ -317,10 +345,15 @@ class OperationExtractor:
         Args:
             operation: The OpenAPI operation to extract parameters from.
             path_item_parameters: Optional path-level parameters to inherit.
+            fn_name: The operation's function name, which names its inline
+                parameter models (defaults to the operationId).
+            path: The URL path, which names inline path-level parameter models.
 
         Returns:
             List of Parameter objects for path/query/header/cookie parameters.
         """
+        op_name = fn_name or operation.operationId or ''
+
         # Merge path-level and operation-level parameters
         # Operation parameters override path-level parameters with same name+location
         all_params = []
@@ -332,7 +365,9 @@ class OperationExtractor:
             if param is None:
                 continue
 
-            built = self._build_parameter(param)
+            built = self._build_parameter(
+                param, _parameter_model_name(param_or_ref, op_name, param.name)
+            )
             if built is not None:
                 all_params.append(built)
             param_keys_seen.add((param.name, param.in_))
@@ -344,7 +379,9 @@ class OperationExtractor:
                 continue
 
             if (param.name, param.in_) not in param_keys_seen:
-                built = self._build_parameter(param)
+                built = self._build_parameter(
+                    param, _parameter_model_name(param_or_ref, path, param.name)
+                )
                 if built is not None:
                     all_params.append(built)
 
@@ -433,24 +470,27 @@ class OperationExtractor:
         # Required first, so the generated signature can make them positional.
         return sorted(by_name.values(), key=lambda f: not f.required)
 
-    def _build_parameter(self, param: OpenAPIParameter) -> Parameter | None:
+    def _build_parameter(
+        self, param: OpenAPIParameter, model_name: str | None = None
+    ) -> Parameter | None:
         """Build a Parameter from a resolved OpenAPI parameter object.
 
+        ``model_name`` names the model an inline object schema becomes.
         Returns None for a parameter the generated client cannot send, after
         logging why.
         """
         if param.in_ == 'querystring':
-            return self._build_querystring_parameter(param)
+            return self._build_querystring_parameter(param, model_name)
 
         param_type = None
         style, explode = _resolve_param_serialization(param)
 
         if param.schema_ is not None:
-            param_type = self.typegen.schema_to_type(param.schema_)
+            param_type = self.typegen.schema_to_type(param.schema_, name=model_name)
         elif param.content:
             content_type, media = next(iter(param.content.items()))
             if media.schema_ is not None:
-                param_type = self.typegen.schema_to_type(media.schema_)
+                param_type = self.typegen.schema_to_type(media.schema_, name=model_name)
             if is_json_media_type(content_type):
                 style, explode = 'json', False
 
@@ -467,7 +507,9 @@ class OperationExtractor:
             explode=explode,
         )
 
-    def _build_querystring_parameter(self, param: OpenAPIParameter) -> Parameter | None:
+    def _build_querystring_parameter(
+        self, param: OpenAPIParameter, model_name: str | None = None
+    ) -> Parameter | None:
         """Map an OpenAPI 3.2 ``in: querystring`` parameter onto a query parameter.
 
         A ``querystring`` parameter describes the whole query string through
@@ -499,7 +541,7 @@ class OperationExtractor:
             name_sanitized=sanitize_parameter_field_name(param.name),
             location='query',
             required=param.required or False,
-            type=self.typegen.schema_to_type(form_schema),
+            type=self.typegen.schema_to_type(form_schema, name=model_name),
             description=param.description,
             style='form',
             explode=True,
@@ -552,6 +594,7 @@ class OperationExtractor:
         operation: Operation,
         path_item_parameters: list | None = None,
         path: str = '',
+        fn_name: str | None = None,
     ) -> tuple[list[Parameter], RequestBodyInfo | None]:
         """Get all parameters and request body info for an operation.
 
@@ -559,30 +602,22 @@ class OperationExtractor:
             operation: The OpenAPI operation to extract parameters from.
             path_item_parameters: Optional path-level parameters to inherit.
             path: The URL path, used to resolve per-path body configuration.
+            fn_name: The operation's function name, naming inline parameter
+                models.
 
         Returns:
             A tuple of (parameters, request_body_info) where:
             - parameters: List of Parameter objects (path, query, header)
             - request_body_info: RequestBodyInfo object or None
         """
-        params = self._extract_operation_parameters(operation, path_item_parameters)
+        params = self._extract_operation_parameters(
+            operation, path_item_parameters, fn_name, path
+        )
         body_info = self._extract_request_body(operation, path)
         if body_info is not None and body_info.flattened_fields:
             _disambiguate_flattened_fields(params, body_info.flattened_fields)
 
         return params, body_info
-
-    @staticmethod
-    def _path_based_name(method: str, path: str) -> str:
-        """Derive a raw function name from an HTTP method and URL path.
-
-        Example: ``('get', '/v1/feed/trial/changes')`` ->
-        ``'get__v1_feed_trial_changes'`` (``to_snake_case`` collapses the stray
-        underscores afterwards). The method is always included so that different
-        verbs on the same path (e.g. GET vs POST ``/search/count``) stay distinct.
-        """
-        cleaned = path.replace('/', '_').replace('{', '').replace('}', '')
-        return f'{method}_{cleaned}'
 
     def _raw_operation_name(self, method: str, path: str, operation: Operation) -> str:
         """Return the pre-sanitized function name for an operation.
@@ -594,8 +629,8 @@ class OperationExtractor:
         falling back to the path when it is absent.
         """
         if self.config.function_naming == 'path':
-            return self._path_based_name(method, path)
-        return operation.operationId or self._path_based_name(method, path)
+            return path_based_name(method, path)
+        return operation.operationId or path_based_name(method, path)
 
     def _generate_endpoint(
         self,
@@ -620,7 +655,7 @@ class OperationExtractor:
         async_fn_name = f'async_{fn_name}'
 
         parameters, request_body_info = self._get_param_model(
-            operation, path_item_parameters, path
+            operation, path_item_parameters, path, fn_name
         )
         response_infos, response_model = self._get_response_models(operation)
         docs = self._build_operation_docs(operation)

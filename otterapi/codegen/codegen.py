@@ -160,6 +160,9 @@ def _topo_sort_by_base_classes(
 
     def base_deps(t: object) -> set[str]:
         impl = t.implementation_ast  # type: ignore[attr-defined]
+        if isinstance(impl, ast.Assign) and isinstance(impl.value, ast.Name):
+            # ``Alias = Model`` needs ``Model`` defined first, like a base.
+            return {impl.value.id} & name_to_type.keys()
         if not isinstance(impl, ast.ClassDef):
             return set()
         return {
@@ -838,6 +841,10 @@ class Codegen(OpenAPIProcessor):
 
         Returns:
             The list of generated file paths, relative to the output directory.
+
+        Raises:
+            OutputError: If a file or directory cannot be written (the
+                ``OSError`` is its ``__cause__``).
         """
         self._load_schema()
 
@@ -861,6 +868,12 @@ class Codegen(OpenAPIProcessor):
 
         try:
             return self._generate_into(directory)
+        except OSError as exc:
+            # Writes not routed through ModuleWriter (directories, py.typed,
+            # runtime helper modules, the client.py stub).
+            _restore_directory(directory, snapshot, existed=existed)
+            path = str(exc.filename) if exc.filename else str(directory)
+            raise OutputError(path, cause=exc) from exc
         except BaseException:
             _restore_directory(directory, snapshot, existed=existed)
             raise

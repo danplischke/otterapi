@@ -16,7 +16,11 @@ from otterapi.codegen.ast_utils import (
     prune_unused_imports,
     sort_import_blocks,
 )
-from otterapi.exceptions import CodeGenerationError, SchemaReferenceError
+from otterapi.exceptions import (
+    CodeGenerationError,
+    OutputError,
+    SchemaReferenceError,
+)
 from otterapi.openapi.v3_2 import OpenAPI, Reference, Schema
 
 __all__ = ('is_url', 'sanitize_identifier', 'to_snake_case')
@@ -404,7 +408,8 @@ def write_mod(
         SyntaxError: If the generated code is not valid Python (when validate_code=True).
         CodeGenerationError: If the generated code references names it never
             binds (when validate_code=True).
-        OSError: If the file cannot be written.
+        OutputError: If the file cannot be written (the ``OSError`` is its
+            ``__cause__``).
     """
     # Convert path to string for consistency
     path = UPath(path)
@@ -437,10 +442,12 @@ def write_mod(
     if format_code:
         file_content = format_source(file_content)
 
-    # Write to file
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(str(path), 'w', encoding='utf-8') as f:
-        f.write(file_content)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(str(path), 'w', encoding='utf-8') as f:
+            f.write(file_content)
+    except OSError as e:
+        raise OutputError(str(path), cause=e) from e
 
 
 @dataclass(frozen=True)

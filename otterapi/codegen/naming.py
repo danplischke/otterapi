@@ -20,13 +20,13 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from otterapi.codegen.utils import to_snake_case
+from otterapi.codegen.utils import to_attribute_name
 from otterapi.exceptions import ConfigurationError
 
 if TYPE_CHECKING:
     from otterapi.config import NamingConfig, VersioningConfig
 
-__all__ = ['AssignedName', 'NamedOperation', 'assign_names']
+__all__ = ['AssignedName', 'NamedOperation', 'assign_names', 'path_based_name']
 
 
 @dataclass(frozen=True)
@@ -72,6 +72,30 @@ def _route_versions(
     return {i: v for i, v in versions.items() if v is not None}
 
 
+def _base_name(name: str, op: NamedOperation) -> str:
+    """``name`` as a function identifier, or the method+path name if none remains.
+
+    A leading digit gets the attribute-name ``n`` prefix (``2fa`` -> ``n2fa``);
+    a name with nothing ASCII in it (``認証``) falls back to the name an
+    operation without an operationId gets.
+    """
+    return to_attribute_name(name) or to_attribute_name(
+        path_based_name(op.method, op.path)
+    )
+
+
+def path_based_name(method: str, path: str) -> str:
+    """Derive a raw function name from an HTTP method and URL path.
+
+    Example: ``('get', '/v1/feed/trial/changes')`` ->
+    ``'get__v1_feed_trial_changes'`` (``to_snake_case`` collapses the stray
+    underscores afterwards). The method is always included so that different
+    verbs on the same path (e.g. GET vs POST ``/search/count``) stay distinct.
+    """
+    cleaned = path.replace('/', '_').replace('{', '').replace('}', '')
+    return f'{method}_{cleaned}'
+
+
 def assign_names(
     ops: list[NamedOperation],
     naming: NamingConfig,
@@ -79,7 +103,7 @@ def assign_names(
 ) -> list[AssignedName]:
     """Final function names for ``ops``, in the same order."""
     renamed = [naming.apply(op.raw_name) for op in ops]
-    bases = [to_snake_case(name) for name in renamed]
+    bases = [_base_name(name, op) for name, op in zip(renamed, ops, strict=True)]
     was_renamed = [new != op.raw_name for new, op in zip(renamed, ops, strict=True)]
 
     groups: dict[str, list[int]] = defaultdict(list)

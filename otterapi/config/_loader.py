@@ -62,6 +62,11 @@ def _expand_env_vars_recursive(obj: Any) -> Any:
         return obj
 
 
+def _syntax_error(label: str, path: Path, exc: Exception) -> ConfigurationError:
+    """A parse failure of the config file at ``path``, as a ConfigurationError."""
+    return ConfigurationError(f'Invalid {label} syntax: {exc}', config_path=str(path))
+
+
 def load_yaml(path: str | Path) -> dict:
     """Load configuration from a YAML file.
 
@@ -73,7 +78,8 @@ def load_yaml(path: str | Path) -> dict:
 
     Raises:
         FileNotFoundError: If the file doesn't exist.
-        yaml.YAMLError: If the file is not valid YAML.
+        ConfigurationError: If the file is not valid YAML (the
+            ``yaml.YAMLError`` is its ``__cause__``).
     """
     import yaml
 
@@ -82,7 +88,10 @@ def load_yaml(path: str | Path) -> dict:
         raise FileNotFoundError(f'Configuration file not found: {path}')
 
     content = path.read_text(encoding='utf-8')
-    data = yaml.safe_load(content)
+    try:
+        data = yaml.safe_load(content)
+    except yaml.YAMLError as e:
+        raise _syntax_error('YAML', path, e) from e
 
     # Expand environment variables
     return _expand_env_vars_recursive(data)
@@ -99,14 +108,18 @@ def load_json(path: str | Path) -> dict:
 
     Raises:
         FileNotFoundError: If the file doesn't exist.
-        json.JSONDecodeError: If the file is not valid JSON.
+        ConfigurationError: If the file is not valid JSON (the
+            ``json.JSONDecodeError`` is its ``__cause__``).
     """
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f'Configuration file not found: {path}')
 
     content = path.read_text(encoding='utf-8')
-    data = json.loads(content)
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError as e:
+        raise _syntax_error('JSON', path, e) from e
 
     # Expand environment variables
     return _expand_env_vars_recursive(data)
@@ -123,6 +136,8 @@ def load_toml(path: str | Path) -> dict:
 
     Raises:
         FileNotFoundError: If the file doesn't exist.
+        ConfigurationError: If the file is not valid TOML (the
+            ``tomllib.TOMLDecodeError`` is its ``__cause__``).
         MissingConfigSectionError: If the file has no ``[tool.otterapi]``
             section (also a ``KeyError``).
     """
@@ -133,7 +148,10 @@ def load_toml(path: str | Path) -> dict:
         raise FileNotFoundError(f'Configuration file not found: {path}')
 
     content = path.read_text(encoding='utf-8')
-    data = tomllib.loads(content)
+    try:
+        data = tomllib.loads(content)
+    except tomllib.TOMLDecodeError as e:
+        raise _syntax_error('TOML', path, e) from e
 
     # Extract tool.otterapi section
     tools = data.get('tool', {})
@@ -157,7 +175,7 @@ def load_config_file(path: str | Path) -> dict:
 
     Raises:
         FileNotFoundError: If the file doesn't exist.
-        ValueError: If the file format is not supported.
+        ConfigurationError: If the file is not valid YAML, JSON or TOML.
     """
     path = Path(path)
 
@@ -308,6 +326,7 @@ def get_config(path: str | None = None) -> CodegenConfig:
 
     Raises:
         FileNotFoundError: If no configuration can be found.
+        ConfigurationError: If the configuration file cannot be parsed.
         ConfigValidationError: If the configuration is invalid (wraps
             ``pydantic.ValidationError`` with a friendly multi-line message).
     """
