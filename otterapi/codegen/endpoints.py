@@ -697,11 +697,7 @@ class ParameterASTBuilder:
                 if body.type and body.type.annotation_ast
                 else _name('Any')
             )
-            keywords: list[ast.keyword] = []
-            if not body.exclude_unset:
-                keywords.append(
-                    ast.keyword(arg='exclude_unset', value=ast.Constant(value=False))
-                )
+            keywords = _exclude_unset_off_keywords(body)
             if not body.required:
                 keywords.append(
                     ast.keyword(arg='optional', value=ast.Constant(value=True))
@@ -735,20 +731,22 @@ class ParameterASTBuilder:
                 orelse=ast.Constant(value=None),
             )
 
+        def _runtime_dump(helper: str) -> ast.expr:
+            """``helper(body)``, passing ``exclude_unset=False`` when it is off."""
+            return _call(
+                func=_name(helper),
+                args=[_name(body_name)],
+                keywords=_exclude_unset_off_keywords(body),
+            )
+
         body_expr: ast.expr
         if body.is_json and body.type and body.type.type in ('model', 'root'):
             body_expr = _body_value()
+        elif body.is_json and body.type and body.flattened_fields is None:
+            # A union or array body holds models but has no model_dump itself.
+            body_expr = _runtime_dump('dump_json_body')
         elif body.is_multipart:
-            keywords: list[ast.keyword] = []
-            if not body.exclude_unset:
-                keywords.append(
-                    ast.keyword(arg='exclude_unset', value=ast.Constant(value=False))
-                )
-            body_expr = _call(
-                func=_name('build_multipart_body'),
-                args=[_name(body_name)],
-                keywords=keywords,
-            )
+            body_expr = _runtime_dump('build_multipart_body')
         elif body.is_form:
             if body.type and body.type.type in ('model', 'root'):
                 body_expr = _body_value()
@@ -758,6 +756,16 @@ class ParameterASTBuilder:
             body_expr = _name(body_name)
 
         return body_expr, body.httpx_param_name
+
+
+def _exclude_unset_off_keywords(body: RequestBodyInfo) -> list[ast.keyword]:
+    """``[exclude_unset=False]`` when the document turns it off, else ``[]``.
+
+    The runtime body helpers default to ``exclude_unset=True``.
+    """
+    if body.exclude_unset:
+        return []
+    return [ast.keyword(arg='exclude_unset', value=ast.Constant(value=False))]
 
 
 @dataclass

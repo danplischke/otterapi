@@ -1140,6 +1140,7 @@ def finalize_file_imports(sink: EmitSink, resolver: TypeResolver) -> list[ast.st
                 'format_path_param',
                 'build_request_body',
                 'build_multipart_body',
+                'dump_json_body',
             }
         }
     )

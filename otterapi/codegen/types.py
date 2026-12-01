@@ -1683,8 +1683,33 @@ class TypeGenerator(OpenAPIProcessor):
 
             return type_
 
+        if not (schema_name or name or resolved.title) and self._is_allof_alias(
+            resolved
+        ):
+            # ``allOf: [$ref]`` is the usual way to decorate a reference (with a
+            # description or ``nullable``); an anonymous wrapper subclass adds
+            # nothing, so use the referenced type itself.
+            return self.schema_to_type(
+                cast('list', resolved.allOf)[0], base_name=base_name
+            )
+
         return self._create_pydantic_model(
             resolved, schema_name or name, base_name=base_name
+        )
+
+    @staticmethod
+    def _is_allof_alias(schema: Schema) -> bool:
+        """True for an ``allOf`` of exactly one member that adds no structure."""
+        ap = schema.additionalProperties
+        return (
+            len(schema.allOf or []) == 1
+            and not schema.properties
+            and not schema.anyOf
+            and not schema.oneOf
+            and not schema.patternProperties
+            and not isinstance(ap, (Schema, Reference))
+            and ap is not False
+            and schema.discriminator is None
         )
 
     def _referenced_type_name(self, ref: Reference) -> str | None:
@@ -1841,6 +1866,10 @@ class TypeGenerator(OpenAPIProcessor):
             )
             return self._make_any_type()
 
+        const_type = self._const_type(resolved)
+        if const_type is not None:
+            return const_type
+
         if resolved.type == DataType.array:
             type_ = self._create_array_type(
                 schema=resolved, base_name=effective_base_name
@@ -1855,21 +1884,107 @@ class TypeGenerator(OpenAPIProcessor):
                 resolved, name=schema_name or name, base_name=effective_base_name
             )
         elif isinstance(resolved.type, list) and (
-            resolved.properties or resolved.allOf
+            resolved.properties
+            or resolved.allOf
+            or (
+                (resolved.anyOf or resolved.oneOf)
+                and self._get_non_null_type(resolved) in (None, DataType.object)
+            )
         ):
-            # OpenAPI 3.0 nullable object schema converted to type array by the
-            # spec adapter (e.g. ``nullable: true`` with no explicit ``type``
-            # becomes ``type: [null]``).  Treat as object and wrap nullable.
+            # OpenAPI 3.0 nullable object/composition schema converted to a
+            # type array by the spec adapter (``nullable: true`` with no
+            # explicit ``type`` becomes ``type: [null]``). Build the object or
+            # composition and wrap it nullable, rather than reading the type
+            # array alone (which would yield a bare ``None``).
             type_ = self._create_object_type(
                 resolved, name=schema_name or name, base_name=effective_base_name
             )
             if self._is_nullable(resolved):
                 type_ = self._make_nullable_type(type_)
+        elif self._is_structured_type_array(resolved):
+            type_ = self._type_array_to_type(
+                resolved, base_name=effective_base_name, field_name=field_name
+            )
         else:
             type_ = self._get_primitive_type_ast(
                 resolved, base_name=effective_base_name, field_name=field_name
             )
 
+        return type_
+
+    @staticmethod
+    def _const_type(schema: Schema) -> Type | None:
+        """``Literal[value]`` for a ``const`` schema, or ``None`` if there is none.
+
+        Only values ``Literal`` can spell are handled (str, int, bool, null);
+        a float or container ``const`` keeps its ordinary type.
+        """
+        if 'const' not in schema.model_fields_set:
+            return None
+        value = schema.const
+        annotation: ast.expr
+        if value is None:
+            annotation = ast.Constant(value=None)
+        elif isinstance(value, (str, int, bool)):
+            annotation = _subscript('Literal', ast.Constant(value=value))
+        else:
+            return None
+        type_ = Type(
+            None,
+            None,
+            annotation_ast=annotation,
+            implementation_ast=None,
+            type='primitive',
+        )
+        if value is not None:
+            type_.add_annotation_import('typing', 'Literal')
+        return type_
+
+    def _non_null_types(self, schema: Schema) -> list[DataType]:
+        assert isinstance(schema.type, list)
+        return [t for t in schema.type if t != DataType.null]
+
+    def _is_structured_type_array(self, schema: Schema) -> bool:
+        """True for a type array the primitive mapping cannot express alone.
+
+        That is several non-null types (``[string, integer]``) or an array or
+        object member (``[array, null]``); a plain ``[string, null]`` or an
+        enum stays on the primitive path.
+        """
+        if not isinstance(schema.type, list) or schema.enum:
+            return False
+        non_null = self._non_null_types(schema)
+        return len(non_null) > 1 or any(
+            t in (DataType.array, DataType.object) for t in non_null
+        )
+
+    def _type_array_to_type(
+        self, schema: Schema, base_name: str | None, field_name: str | None
+    ) -> Type:
+        """Union of the schema typed as each member of its ``type`` array."""
+        members = [
+            self._schema_to_type_uncached(
+                schema.model_copy(update={'type': member}), base_name, field_name
+            )
+            for member in self._non_null_types(schema)
+        ]
+        if len(members) == 1:
+            type_ = members[0]
+        else:
+            type_ = Type(
+                None,
+                None,
+                annotation_ast=_union_expr(
+                    [m.annotation_ast for m in members if m.annotation_ast is not None]
+                ),
+                implementation_ast=None,
+                type='primitive',
+            )
+            type_.copy_imports_from_sub_types(members)
+            for member in members:
+                type_.add_dependency(member)
+        if self._is_nullable(schema):
+            type_ = self._make_nullable_type(type_)
         return type_
 
     def get_sorted_types(self) -> list[Type]:

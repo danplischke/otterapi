@@ -6,6 +6,8 @@ its ``_client`` module to verify the new subclass hierarchy + dispatch.
 
 from __future__ import annotations
 
+import copy
+import pickle
 from pathlib import Path
 
 import httpx2
@@ -199,3 +201,34 @@ class TestRegistryHelpers:
         for status, cls in errors._STATUS_ERROR_MAP.items():
             assert isinstance(status, int)
             assert issubclass(cls, errors.BaseAPIError)
+
+
+class TestPickleAndCopy:
+    """The keyword-only ``__init__`` must not break pickle or copy."""
+
+    def _error(self, errors):
+        response = httpx2.Response(
+            404,
+            json={'detail': 'no such user'},
+            request=httpx2.Request('GET', 'https://example.test/users/1'),
+        )
+        return errors.BaseAPIError.from_response(response)
+
+    @pytest.mark.parametrize(
+        'clone',
+        [
+            lambda e: pickle.loads(pickle.dumps(e)),
+            copy.copy,
+            copy.deepcopy,
+        ],
+        ids=['pickle', 'copy', 'deepcopy'],
+    )
+    def test_round_trip_preserves_type_and_attributes(self, errors, clone):
+        original = self._error(errors)
+        clone_ = clone(original)
+        assert type(clone_) is errors.NotFoundError
+        assert str(clone_) == str(original) == 'HTTP 404 Error: no such user'
+        assert clone_.status_code == 404
+        assert clone_.detail == 'no such user'
+        assert clone_.body == original.body
+        assert clone_.response.status_code == 404
