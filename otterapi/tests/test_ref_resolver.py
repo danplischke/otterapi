@@ -492,3 +492,30 @@ def test_allof_alias_param_collapses_to_the_referenced_type(tmp_path, decoration
         base_url='https://x.test',
     )
     assert not hasattr(pkg.models, 'GetAFilterParam')
+
+
+def test_nested_pointer_alias_is_not_emitted_under_a_pointer_token(tmp_path):
+    spec = {
+        'openapi': '3.1.0',
+        'info': {'title': 'T', 'version': '1'},
+        'paths': _returning(
+            '#/components/schemas/Order/properties/user',
+            '#/components/schemas/Order/allOf/0',
+        ),
+        'components': {
+            'schemas': {
+                'User': _obj('name'),
+                'Base': _obj('id'),
+                'Order': {
+                    'allOf': [{'$ref': '#/components/schemas/Base'}],
+                    'properties': {'user': {'$ref': '#/components/schemas/User'}},
+                },
+            }
+        },
+    }
+    from otterapi.tests.helpers import generate_package
+
+    pkg = generate_package(tmp_path, 'nested_alias', spec, base_url='https://x.test')
+    assert not hasattr(pkg.models, 'user')
+    assert not hasattr(pkg.models, '_0')
+    assert not {'user', '_0'} & set(pkg.models.__all__)

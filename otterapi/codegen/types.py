@@ -109,6 +109,8 @@ _PYDANTIC_RESERVED_NAMES: frozenset[str] = frozenset(
     }
 )
 
+_COMPONENT_SCHEMA_PREFIX = '#/components/schemas/'
+
 __all__ = [
     'Type',
     'Parameter',
@@ -1885,7 +1887,11 @@ class TypeGenerator(OpenAPIProcessor):
             return target
         self._ref_type_names[ref.ref] = target.name
         alias_name = sanitize_identifier(ref.ref.rsplit('/', 1)[-1])
-        if alias_name != target.name and alias_name not in self.types:
+        direct = (
+            ref.ref.startswith(_COMPONENT_SCHEMA_PREFIX)
+            and '/' not in (ref.ref[len(_COMPONENT_SCHEMA_PREFIX) :])
+        )
+        if direct and alias_name != target.name and alias_name not in self.types:
             self.types[alias_name] = Type(
                 reference=ref.ref,
                 name=alias_name,
