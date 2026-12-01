@@ -388,10 +388,13 @@ class Codegen(OpenAPIProcessor):
 
         ``./petstore_client`` gives ``PETSTORE_CLIENT``.  When the output path
         has no usable final component (``.``), the client class name is used.
+        A leading digit gets a ``_`` (``./3scale`` gives ``_3SCALE``), as for
+        module names, since a shell variable cannot start with one.
         """
-        return to_env_var_name(UPath(self.config.output).name) or to_env_var_name(
+        prefix = to_env_var_name(UPath(self.config.output).name) or to_env_var_name(
             self._get_client_class_name()
         )
+        return f'_{prefix}' if prefix[:1].isdigit() else prefix
 
     def _is_absolute_url(self, url: str) -> bool:
         """Check if a URL is absolute (has scheme and netloc)."""

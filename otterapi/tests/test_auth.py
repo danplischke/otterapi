@@ -234,6 +234,8 @@ class TestAuthConfig:
             ('out/my-api', 'MY_API'),
             # '.' has no final path component, so the client class name is used.
             ('.', 'PET_STORE_CLIENT'),
+            # A shell variable name cannot start with a digit.
+            ('out/3scale', '_3SCALE'),
         ],
     )
     def test_default_prefix_source(self, output: str, expected: str):

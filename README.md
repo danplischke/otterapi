@@ -1300,7 +1300,9 @@ upper-cased. `env_prefix` defaults to the generated package name, upper-cased â€
 so with `output: ./petstore_client` the `api_key` scheme above falls back to
 `PETSTORE_CLIENT_API_KEY`, and clients generated side by side never share a
 variable. (If the output path has no final component, such as `.`, the client
-class name is used instead.) Set `env_prefix` to choose the prefix yourself:
+class name is used instead, and a name starting with a digit gets a leading
+`_`: `output: ./3scale` gives `_3SCALE_*`.) Set `env_prefix` to choose the
+prefix yourself:
 
 ```yaml
 documents:
