@@ -200,3 +200,61 @@ class TestV2NullableArrayItems:
         assert 'list[Any]' not in source
         # The element type must be preserved, not silently dropped to ``str``.
         assert 'tags: list[str]' not in source
+
+
+def _composition_spec(version: str, properties: dict) -> dict:
+    return {
+        'openapi': version,
+        'info': {'title': 'nullable composition', 'version': '1.0.0'},
+        'paths': {},
+        'components': {
+            'schemas': {
+                'Pet': {'type': 'object', 'properties': {'name': {'type': 'string'}}},
+                'User': {'type': 'object', 'properties': properties},
+            },
+        },
+    }
+
+
+PET_REF = {'$ref': '#/components/schemas/Pet'}
+
+
+class TestNullableComposition:
+    """A nullable ``anyOf``/``oneOf``/``allOf`` keeps its members.
+
+    The 3.0 upgrade folds ``nullable: true`` on a type-less schema into
+    ``type: [null]``; the composition must still be typed, plus ``None``.
+    """
+
+    def test_v3_0_nullable_composition_keeps_members(self):
+        source = _emit_user(
+            _composition_spec(
+                '3.0.3',
+                {
+                    'single': {'anyOf': [PET_REF], 'nullable': True},
+                    'any': {'anyOf': [PET_REF, {'type': 'string'}], 'nullable': True},
+                    'one': {'oneOf': [PET_REF, {'type': 'string'}], 'nullable': True},
+                    'all': {'allOf': [PET_REF], 'nullable': True},
+                },
+            )
+        )
+        assert 'single: Pet | None' in source
+        assert 'any: Pet | str | None' in source
+        assert 'one: Pet | str | None' in source
+        assert 'all: Pet | None' in source
+
+    def test_v3_1_null_member_composition(self):
+        source = _emit_user(
+            _composition_spec(
+                '3.1.0',
+                {
+                    'any': {'anyOf': [PET_REF, {'type': 'string'}, {'type': 'null'}]},
+                    'typed': {
+                        'type': ['object', 'null'],
+                        'oneOf': [PET_REF, {'type': 'string'}],
+                    },
+                },
+            )
+        )
+        assert 'any: Pet | str | None' in source
+        assert 'typed: Pet | str | None' in source

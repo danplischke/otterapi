@@ -1675,8 +1675,33 @@ class TypeGenerator(OpenAPIProcessor):
 
             return type_
 
+        if not (schema_name or name or resolved.title) and self._is_allof_alias(
+            resolved
+        ):
+            # ``allOf: [$ref]`` is the usual way to decorate a reference (with a
+            # description or ``nullable``); an anonymous wrapper subclass adds
+            # nothing, so use the referenced type itself.
+            return self.schema_to_type(
+                cast('list', resolved.allOf)[0], base_name=base_name
+            )
+
         return self._create_pydantic_model(
             resolved, schema_name or name, base_name=base_name
+        )
+
+    @staticmethod
+    def _is_allof_alias(schema: Schema) -> bool:
+        """True for an ``allOf`` of exactly one member that adds no structure."""
+        ap = schema.additionalProperties
+        return (
+            len(schema.allOf or []) == 1
+            and not schema.properties
+            and not schema.anyOf
+            and not schema.oneOf
+            and not schema.patternProperties
+            and not isinstance(ap, (Schema, Reference))
+            and ap is not False
+            and schema.discriminator is None
         )
 
     def _referenced_type_name(self, ref: Reference) -> str | None:
@@ -1797,11 +1822,18 @@ class TypeGenerator(OpenAPIProcessor):
                 resolved, name=schema_name, base_name=effective_base_name
             )
         elif isinstance(resolved.type, list) and (
-            resolved.properties or resolved.allOf
+            resolved.properties
+            or resolved.allOf
+            or (
+                (resolved.anyOf or resolved.oneOf)
+                and self._get_non_null_type(resolved) in (None, DataType.object)
+            )
         ):
-            # OpenAPI 3.0 nullable object schema converted to type array by the
-            # spec adapter (e.g. ``nullable: true`` with no explicit ``type``
-            # becomes ``type: [null]``).  Treat as object and wrap nullable.
+            # OpenAPI 3.0 nullable object/composition schema converted to a
+            # type array by the spec adapter (``nullable: true`` with no
+            # explicit ``type`` becomes ``type: [null]``). Build the object or
+            # composition and wrap it nullable, rather than reading the type
+            # array alone (which would yield a bare ``None``).
             type_ = self._create_object_type(
                 resolved, name=schema_name, base_name=effective_base_name
             )
