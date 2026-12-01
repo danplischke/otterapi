@@ -526,6 +526,17 @@ def _schema_constraints_to_field_kwargs(schema: 'Schema') -> list[ast.keyword]:
     return kwargs
 
 
+def _single_tag(schema: Schema) -> list[Any] | None:
+    """The one value a discriminator property pins, from ``enum`` or ``const``."""
+    if schema.enum and len(schema.enum) == 1:
+        return list(schema.enum)
+    if 'const' in schema.model_fields_set and isinstance(
+        schema.const, (str, int, bool)
+    ):
+        return [schema.const]
+    return None
+
+
 def _is_enum(type_: Type) -> bool:
     """True for a generated ``Enum``/``StrEnum`` class (also tagged ``'model'``)."""
     impl = type_.implementation_ast
@@ -1216,8 +1227,8 @@ class TypeGenerator(OpenAPIProcessor):
             disc_prop = props.get(prop_name)
             if disc_prop is None or not isinstance(disc_prop, Schema):
                 return False
-            # A single-value enum is the only reliable source of Literal.
-            if not (disc_prop.enum and len(disc_prop.enum) == 1):
+            # A single-value enum or a const is the only reliable source of Literal.
+            if _single_tag(disc_prop) is None:
                 return False
         return True
 
@@ -1253,7 +1264,9 @@ class TypeGenerator(OpenAPIProcessor):
                     if not isinstance(resolved, Schema):
                         continue
                     disc_prop = cast('Schema', (resolved.properties or {})[prop])
-                    tags.setdefault(id(resolved), {})[prop] = list(disc_prop.enum or [])
+                    tags.setdefault(id(resolved), {})[prop] = (
+                        _single_tag(disc_prop) or []
+                    )
             except (ValueError, KeyError, SchemaReferenceError):
                 continue
         return tags
