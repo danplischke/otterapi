@@ -67,7 +67,7 @@ def _send(mod, client):
 
 class TestCollectAuthSchemes:
     def test_no_document_yields_nothing(self):
-        assert collect_auth_schemes(None) == []
+        assert collect_auth_schemes(None, 'X') == []
 
     def test_unsupported_scheme_is_skipped_not_fatal(self, tmp_path: Path):
         """An unknown scheme must not stop the rest of the client generating."""
@@ -183,15 +183,25 @@ class TestAuthConfig:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         mod = _generate(tmp_path, self.SPEC, 'auth_env')
-        monkeypatch.setenv('OTTER_API_KEY', 'from-env')
+        monkeypatch.setenv('AUTH_ENV_API_KEY', 'from-env')
         request = _send(mod, mod.Client())
         assert request.headers['X-Key'] == 'from-env'
+
+    def test_default_prefix_is_the_package_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Clients generated side by side must not read each other's variables."""
+        mod = _generate(tmp_path, self.SPEC, 'petstore_client')
+        monkeypatch.setenv('OTTER_API_KEY', 'old-default')
+        monkeypatch.setenv('PETSTORE_CLIENT_API_KEY', 'derived')
+        request = _send(mod, mod.Client())
+        assert request.headers['X-Key'] == 'derived'
 
     def test_explicit_argument_beats_the_environment(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         mod = _generate(tmp_path, self.SPEC, 'auth_env_override')
-        monkeypatch.setenv('OTTER_API_KEY', 'from-env')
+        monkeypatch.setenv('AUTH_ENV_OVERRIDE_API_KEY', 'from-env')
         request = _send(mod, mod.Client(api_key='explicit'))
         assert request.headers['X-Key'] == 'explicit'
 
@@ -277,7 +287,7 @@ class TestEnvVarNames:
             'auth_envvar_partial',
             auth=AuthConfig(env_vars={'api_key': 'STRIPE_SECRET_KEY'}),
         )
-        monkeypatch.setenv('OTTER_BEARER_AUTH', 'tok')
+        monkeypatch.setenv('AUTH_ENVVAR_PARTIAL_BEARER_AUTH', 'tok')
         assert _send(mod, mod.Client()).headers['Authorization'] == 'Bearer tok'
 
     def test_named_variable_beats_the_prefix(

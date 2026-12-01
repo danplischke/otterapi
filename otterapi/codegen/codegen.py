@@ -57,6 +57,7 @@ from otterapi.codegen.utils import (
     is_url,
     sanitize_identifier,
     to_attribute_name,
+    to_env_var_name,
 )
 from otterapi.config import DocumentConfig
 from otterapi.exceptions import (
@@ -357,10 +358,23 @@ class Codegen(OpenAPIProcessor):
         """
         if not self.config.auth.enabled or self.openapi is None:
             return []
+        env_prefix = self.config.auth.env_prefix
+        if env_prefix is None:
+            env_prefix = self._default_env_prefix()
         return collect_auth_schemes(
             self._adapter,
-            self.config.auth.env_prefix,
+            env_prefix,
             self.config.auth.env_vars,
+        )
+
+    def _default_env_prefix(self) -> str:
+        """Credential env-var prefix derived from the generated package name.
+
+        ``./petstore_client`` gives ``PETSTORE_CLIENT``.  When the output path
+        has no usable final component (``.``), the client class name is used.
+        """
+        return to_env_var_name(UPath(self.config.output).name) or to_env_var_name(
+            self._get_client_class_name()
         )
 
     def _is_absolute_url(self, url: str) -> bool:

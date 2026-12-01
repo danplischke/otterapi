@@ -1290,8 +1290,11 @@ failing generation.
 ### Credentials from the environment
 
 Omit a credential and the client reads it from `<env_prefix>_<SCHEME_NAME>`,
-upper-cased — so the `api_key` scheme above falls back to `OTTER_API_KEY`.
-Set `env_prefix` per document when one project generates several clients:
+upper-cased. `env_prefix` defaults to the generated package name, upper-cased —
+so with `output: ./petstore_client` the `api_key` scheme above falls back to
+`PETSTORE_CLIENT_API_KEY`, and clients generated side by side never share a
+variable. (If the output path has no final component, such as `.`, the client
+class name is used instead.) Set `env_prefix` to choose the prefix yourself:
 
 ```yaml
 documents:
@@ -1325,7 +1328,7 @@ values, so it has no environment fallback at all.
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `enabled` | bool | `true` | Generate credential parameters from `securitySchemes` |
-| `env_prefix` | string | `OTTER` | Prefix for the environment variables consulted when an argument is omitted. Empty string drops the prefix |
+| `env_prefix` | string | package name, upper-cased | Prefix for the environment variables consulted when an argument is omitted. Empty string drops the prefix |
 | `env_vars` | map | `{}` | Exact environment variable per scheme, keyed by scheme name. Overrides `env_prefix` for the schemes it names |
 
 ### Customizing

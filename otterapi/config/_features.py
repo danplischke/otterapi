@@ -390,13 +390,15 @@ class AuthConfig(BaseModel):
         ),
     )
 
-    env_prefix: str = Field(
-        default='OTTER',
+    env_prefix: str | None = Field(
+        default=None,
         description=(
             'Prefix for the environment variables that supply credentials when '
-            'the constructor argument is omitted (OTTER gives OTTER_API_KEY for '
-            'a scheme named apiKey). Set it per document when a project '
-            'generates several clients; an empty string drops the prefix.'
+            'the constructor argument is omitted (MYAPI gives MYAPI_API_KEY for '
+            'a scheme named apiKey). Defaults to the generated package name, '
+            'upper-cased (output ./petstore_client gives PETSTORE_CLIENT), so '
+            'clients generated side by side never share a variable. An empty '
+            'string drops the prefix.'
         ),
     )
 

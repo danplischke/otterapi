@@ -62,9 +62,6 @@ __all__ = [
     'collect_auth_schemes',
 ]
 
-#: Fallback prefix for the environment variables the client reads.
-DEFAULT_ENV_PREFIX = 'OTTER'
-
 AuthKind = Literal['header', 'query', 'cookie', 'bearer', 'basic']
 
 
@@ -117,7 +114,7 @@ def _env_var_name(prefix: str, scheme_name: str) -> str:
 
 def collect_auth_schemes(
     adapter: OpenAPIAdapter | None,
-    env_prefix: str = DEFAULT_ENV_PREFIX,
+    env_prefix: str,
     env_vars: Mapping[str, str] | None = None,
 ) -> list[AuthScheme]:
     """Reduce a document's ``securitySchemes`` to generation-ready descriptors.
