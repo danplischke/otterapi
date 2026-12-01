@@ -156,7 +156,11 @@ class ApiKeyLocation(StrEnum):
 
 
 class BaseModelWithVendorExtensions(BaseModel):
-    """Base model that allows vendor extensions (x- fields)."""
+    """Unvalidated base for patterned maps (``Responses``) whose keys are data.
+
+    Object models use :class:`LenientModelWithVendorExtensions`, which rejects
+    unknown non-``x-`` keys in strict mode.
+    """
 
     model_config = ConfigDict(extra='allow', populate_by_name=True)
 
@@ -193,7 +197,7 @@ class JsonReference(BaseModel):
 # ============================================================================
 
 
-class Contact(BaseModelWithVendorExtensions):
+class Contact(LenientModelWithVendorExtensions):
     """Contact information for the API."""
 
     name: str | None = None
@@ -201,14 +205,14 @@ class Contact(BaseModelWithVendorExtensions):
     email: str | None = None
 
 
-class License(BaseModelWithVendorExtensions):
+class License(LenientModelWithVendorExtensions):
     """License information for the API."""
 
     name: str
     url: HttpUrl | None = None
 
 
-class Info(BaseModelWithVendorExtensions):
+class Info(LenientModelWithVendorExtensions):
     """General information about the API."""
 
     title: str
@@ -219,14 +223,14 @@ class Info(BaseModelWithVendorExtensions):
     license: License | None = None
 
 
-class ExternalDocs(BaseModelWithVendorExtensions):
+class ExternalDocs(LenientModelWithVendorExtensions):
     """External documentation reference."""
 
     url: HttpUrl
     description: str | None = None
 
 
-class Tag(BaseModelWithVendorExtensions):
+class Tag(LenientModelWithVendorExtensions):
     """API tag for grouping operations."""
 
     name: str
@@ -239,7 +243,7 @@ class Tag(BaseModelWithVendorExtensions):
 # ============================================================================
 
 
-class XML(BaseModelWithVendorExtensions):
+class XML(LenientModelWithVendorExtensions):
     """XML representation metadata."""
 
     name: str | None = None
@@ -254,7 +258,7 @@ class XML(BaseModelWithVendorExtensions):
 # ============================================================================
 
 
-class Schema(BaseModelWithVendorExtensions):
+class Schema(LenientModelWithVendorExtensions):
     """JSON Schema object for Swagger 2.0.
 
     Note: This is a simplified version. Full schema validation is complex
@@ -295,7 +299,7 @@ class Schema(BaseModelWithVendorExtensions):
     example: Any | None = None
 
 
-class FileSchema(BaseModelWithVendorExtensions):
+class FileSchema(LenientModelWithVendorExtensions):
     """Schema for file uploads."""
 
     type: Literal['file']
@@ -314,7 +318,7 @@ class FileSchema(BaseModelWithVendorExtensions):
 # ============================================================================
 
 
-class PrimitivesItems(BaseModelWithVendorExtensions):
+class PrimitivesItems(LenientModelWithVendorExtensions):
     """Items object for primitive array parameters."""
 
     type: PrimitiveType | None = None
@@ -401,7 +405,7 @@ Parameter = BodyParameter | NonBodyParameter | JsonReference
 # ============================================================================
 
 
-class Header(BaseModelWithVendorExtensions):
+class Header(LenientModelWithVendorExtensions):
     """Response header definition."""
 
     type: PrimitiveType

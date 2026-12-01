@@ -255,6 +255,37 @@ class TestSchemaLoaderLenient:
         warnings = loader.get_upgrade_warnings()
         assert any('bogusOperationKey' in w for w in warnings)
 
+    def test_swagger2_info_rejects_unknown_key_in_strict_and_drops_in_lenient(
+        self, temp_dir
+    ):
+        spec = {
+            'swagger': '2.0',
+            'info': {
+                'title': 'Info API',
+                'version': '1.0.0',
+                'bogusInfoKey': 1,
+                'x-logo': {'url': 'https://example.test/logo.png'},
+            },
+            'paths': {
+                '/pets': {
+                    'get': {
+                        'operationId': 'listPets',
+                        'responses': {'200': {'description': 'ok'}},
+                    }
+                }
+            },
+        }
+        path = self._write(temp_dir, spec)
+
+        with pytest.raises(SchemaValidationError) as exc:
+            SchemaLoader().load(path)
+        assert any('bogusInfoKey' in message for message in exc.value.errors)
+
+        loader = SchemaLoader(lenient=True)
+        schema = loader.load(path)
+        assert schema.info.title == 'Info API'
+        assert any('bogusInfoKey' in w for w in loader.get_upgrade_warnings())
+
     def test_openapi_30_callbacks_parse_and_upgrade_to_32(self, temp_dir):
         spec = {
             'openapi': '3.0.3',
