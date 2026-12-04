@@ -470,6 +470,34 @@ def _unwrap_applies(
     return False
 
 
+def _checked_dataframe_path(
+    endpoint: Endpoint,
+    path: str,
+    dataframe_config: DataFrameConfig,
+    resolver: TypeResolver,
+) -> str | None:
+    """The default ``path`` for a ``_df``/``_pl`` helper, or None if it can't apply.
+
+    A document-wide ``dataframe.default_path`` reaches every list endpoint, so
+    one the response lacks (e.g. a bare array) is skipped; a missing
+    per-endpoint path is an error. Unresolvable types keep the path.
+    """
+    if resolver.field_path_status(endpoint, path) != 'absent':
+        return path
+    if dataframe_config.has_explicit_path(endpoint.config_name):
+        raise ConfigurationError(
+            f'dataframe.endpoints.{endpoint.config_name}.path {path!r} does not '
+            f'exist on the response of {endpoint.method.upper()} {endpoint.path}',
+            field=f'dataframe.endpoints.{endpoint.config_name}.path',
+        )
+    logger.debug(
+        'Not defaulting the DataFrame path of %s: its response has no %r field',
+        endpoint.sync_fn_name,
+        path,
+    )
+    return None
+
+
 @dataclass
 class EndpointContext:
     """Everything :func:`emit_endpoint` needs for a single endpoint, resolved once.
@@ -897,6 +925,13 @@ class DataFrameFeature(EndpointFeature):
         df_config = get_dataframe_config_for_endpoint(
             ctx.endpoint, cfg.dataframe, unwrap_type_ast=unwrap_type_ast
         )
+        if df_config.path:
+            df_config = replace(
+                df_config,
+                path=_checked_dataframe_path(
+                    ctx.endpoint, df_config.path, cfg.dataframe, ctx.resolver
+                ),
+            )
 
         ep = ctx.endpoint
         emitted = False

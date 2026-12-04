@@ -143,6 +143,11 @@ class DataFrameConfig(BaseModel):
 
         return self.pandas, self.polars, self.default_path
 
+    def has_explicit_path(self, endpoint_name: str) -> bool:
+        """Whether ``endpoint_name`` sets its own ``path``."""
+        endpoint_config = self.endpoints.get(endpoint_name)
+        return endpoint_config is not None and endpoint_config.path is not None
+
 
 ExportFormat = Literal['csv', 'tsv', 'jsonl', 'parquet']
 

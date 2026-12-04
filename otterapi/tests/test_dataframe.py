@@ -573,8 +573,23 @@ class TestDataFrameIntegration:
             EndpointDataFrameConfig,
         )
 
+        # The per-endpoint path must exist on the response (#70), so wrap the
+        # users list in a ``{"data": {"users": [...]}}`` envelope.
+        spec = simple_openapi_spec
+        users_list = spec['paths']['/users']['get']['responses']['200']['content'][
+            'application/json'
+        ]
+        users_list['schema'] = {
+            'type': 'object',
+            'properties': {
+                'data': {
+                    'type': 'object',
+                    'properties': {'users': users_list['schema']},
+                }
+            },
+        }
         spec_file = tmp_path / 'openapi.json'
-        spec_file.write_text(json.dumps(simple_openapi_spec))
+        spec_file.write_text(json.dumps(spec))
 
         output_dir = tmp_path / 'client'
 
@@ -587,6 +602,7 @@ class TestDataFrameIntegration:
                 polars=False,
                 endpoints={
                     'get_users': EndpointDataFrameConfig(
+                        enabled=True,
                         path='data.users',
                     ),
                 },
