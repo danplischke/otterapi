@@ -84,6 +84,40 @@ class TestCLIInit:
 
 
 class TestResolveCodegenConfig:
+    def test_paths_are_relative_to_the_config_file(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        folder = tmp_path / 'sub'
+        folder.mkdir()
+        (folder / 'otter.yml').write_text(
+            'documents:\n'
+            '  - source: ../spec.json\n'
+            '    output: client\n'
+            '  - source: https://example.test/spec.json\n'
+            '    output: memory://bucket/generated\n'
+        )
+
+        cfg = _resolve_codegen_config('sub/otter.yml', None, None, 'https://api.test')
+
+        local, remote = cfg.documents
+        assert Path(local.source).resolve() == tmp_path / 'spec.json'
+        assert Path(local.output).resolve() == folder / 'client'
+        assert remote.source == 'https://example.test/spec.json'
+        assert remote.output == 'memory://bucket/generated'
+        assert local.base_url == remote.base_url == 'https://api.test'
+
+    def test_cli_and_environment_paths_stay_relative_to_cwd(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv('OTTER_SOURCE', 'spec.json')
+        monkeypatch.setenv('OTTER_OUTPUT', 'client')
+        for cfg in (
+            _resolve_codegen_config('sub/otter.yml', 'spec.json', 'client'),
+            _resolve_codegen_config(None, None, None),
+        ):
+            assert Path(cfg.documents[0].source).resolve() == tmp_path / 'spec.json'
+            assert Path(cfg.documents[0].output).resolve() == tmp_path / 'client'
+
     def test_base_url_override_does_not_mutate_loaded_models(self):
         original_doc = DocumentConfig(
             source='spec.yaml', output='./out', base_url='https://old.example.com'

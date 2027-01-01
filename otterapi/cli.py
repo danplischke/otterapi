@@ -152,6 +152,13 @@ def setup_logging(verbose: bool = False, debug: bool = False) -> None:
     )
 
 
+def _document_path(directory: Path, value: str) -> str:
+    """Anchor local paths without passing URLs or storage URIs through Path."""
+    if '://' in value or Path(value).is_absolute():
+        return value
+    return str(directory / value)
+
+
 def _resolve_codegen_config(
     config: str | None,
     source: str | None,
@@ -187,16 +194,20 @@ def _resolve_codegen_config(
         )
         raise typer.Exit(1)
 
-    if base_url:
-        resolved = resolved.model_copy(
-            update={
-                'documents': [
-                    document.model_copy(update={'base_url': base_url})
-                    for document in resolved.documents
-                ]
-            }
-        )
-    return resolved
+    if not config and not base_url:
+        return resolved
+
+    directory = Path(config).absolute().parent if config else None
+    documents = []
+    for document in resolved.documents:
+        updates = {}
+        if directory is not None:
+            updates['source'] = _document_path(directory, document.source)
+            updates['output'] = _document_path(directory, document.output)
+        if base_url:
+            updates['base_url'] = base_url
+        documents.append(document.model_copy(update=updates))
+    return resolved.model_copy(update={'documents': documents})
 
 
 def _generate_document(

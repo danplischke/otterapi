@@ -77,6 +77,10 @@ OtterAPI looks for configuration in this order:
 4. `[tool.otterapi]` section in `pyproject.toml`
 5. `OTTER_SOURCE` and `OTTER_OUTPUT` environment variables
 
+`otter generate -c sub/otter.yml` resolves relative `source` and `output` paths
+from `sub/`. Paths passed with `--source` and `--output` or through
+`OTTER_SOURCE` and `OTTER_OUTPUT` are relative to the working directory.
+
 ### Config File Formats
 
 **YAML (recommended):**
